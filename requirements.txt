@@ -1,0 +1,12 @@
+# ------------------------------------------------------------
+# SurfGuard — Python dependencies
+# ------------------------------------------------------------
+# Runtime dependency (cross-platform ICMP ping):
+ping3>=4.0
+#
+# System packages required (install via apt, not pip):
+#   sudo apt install wireguard wireguard-tools   # wg-quick
+#   sudo apt install python3-tk                  # tkinter GUI
+#
+# Optional — only needed to build a standalone binary:
+pyinstaller>=6.0
