@@ -16,15 +16,20 @@ import logging
 import os
 import platform
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
 
 import ping3
+try:
+    from icmplib import multiping
+except ImportError:  # pragma: no cover - optional dependency fallback
+    multiping = None
 from dataclasses import dataclass
 from pathlib import Path
-from tkinter import BOTH, END, LEFT, RIGHT, TOP, W, X, BooleanVar, Button, Entry, Frame, Label, Radiobutton, StringVar, Tk, messagebox
+from tkinter import BOTH, END, LEFT, RIGHT, TOP, W, X, Button, Entry, Frame, Label, StringVar, Tk, messagebox
 
 
 def _resolve_app_dir() -> Path:
@@ -49,8 +54,12 @@ CHECK_INTERVAL_SECONDS = 60
 PERIODIC_REFRESH_SECONDS = 1800
 PING_TARGET = "1.1.1.1"
 HANDSHAKE_MAX_AGE_SECONDS = 180
+HANDSHAKE_PROBE_WAIT_SECONDS = 8
+PROBE_INTERFACE_SUFFIX = "-probe"
 
 IS_WINDOWS = platform.system().lower() == "windows"
+IS_MAC = platform.system().lower() == "darwin"
+IS_LINUX = platform.system().lower() == "linux"
 # WireGuard for Windows installs wireguard.exe here by default
 _WG_EXE = (
     Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WireGuard" / "wireguard.exe"
@@ -58,8 +67,8 @@ _WG_EXE = (
 )
 
 LOCATION_ORDER = [
-    "uk-man", "jp-tok", "hk-hkg", "sg-sng", "tw-tai",
-    "de-ber", "ca-tor", "us-lax",
+    "jp-tok", "hk-hkg", "sg-sng", "tw-tai",
+    "de-ber", "uk-man", "ca-tor", "us-lax",
 ]
 
 
@@ -104,7 +113,6 @@ class SurfGuardApp:
         self.subnet_entries: dict[str, Entry] = {}
         self.default_button_bg = ""
         self.scanning_locations: set[str] = set()
-        self.use_high_ip = BooleanVar(value=self.state.get("use_high_ip", False))
 
         self._build_ui()
         self._startup_sync_vpn_state()
@@ -130,8 +138,10 @@ class SurfGuardApp:
             self._set_status("Running. No connection yet.")
 
     def _setup_logging(self) -> None:
+        # filemode='w' truncates the log on each startup — current session only
         logging.basicConfig(
             filename=LOG_FILE,
+            filemode="w",
             level=logging.INFO,
             format="%(asctime)s [%(levelname)s] %(message)s",
         )
@@ -213,8 +223,6 @@ class SurfGuardApp:
         item = state_locs.setdefault(loc.name, {})
         item.setdefault("subnet", subnet)
         item.setdefault("current_x", x)
-        item.setdefault("low_x", 0)
-        item.setdefault("high_x", 0)
         item.setdefault("last_known_good_x", x)
         item.setdefault("endpoint_port", loc.endpoint_port)
 
@@ -318,30 +326,28 @@ class SurfGuardApp:
         # Separator
         Frame(right, bg=SEP_BG, height=1).pack(fill=X, pady=8)
 
-        # IP mode
-        mode_row = Frame(right, bg=PANEL)
-        mode_row.pack(fill=X, pady=(0, 6))
-        Label(mode_row, text="IP mode:", width=10, anchor=W,
-              font=("Helvetica", 9), bg=PANEL, fg=LBL_FG).pack(side=LEFT)
-        for txt, val in (("Low (x)", False), ("High (x+127)", True)):
-            Radiobutton(
-                mode_row, text=txt, variable=self.use_high_ip, value=val,
-                command=self._toggle_ip_mode,
-                bg=PANEL, fg=LBL_FG, selectcolor=PANEL,
-                activebackground=PANEL, activeforeground=HDR_FG,
-                font=("Helvetica", 9),
-            ).pack(side=LEFT, padx=(0, 12))
-
-        # Action buttons
-        action_row = Frame(right, bg=PANEL)
-        action_row.pack(fill=X, pady=(0, 4))
+        # Action buttons — row 1: conf management
+        action_row1 = Frame(right, bg=PANEL)
+        action_row1.pack(fill=X, pady=(0, 4))
         for txt, cmd in (
-            ("Save Subnets",    self._save_subnets_action),
-            ("Reload Confs",    self._reload_confs_action),
-            ("Scan Active IP",  self._scan_active_now),
-            ("Rescan All",       self._scan_all_from_scratch),
+            ("Save Subnets",  self._save_subnets_action),
+            ("Reload Confs",  self._reload_confs_action),
         ):
-            Button(action_row, text=txt, command=cmd,
+            Button(action_row1, text=txt, command=cmd,
+                   bg=BTN_BG, fg=BTN_FG, activebackground=ACCENT,
+                   activeforeground=BTN_FG, relief="flat",
+                   font=("Helvetica", 9), cursor="hand2", padx=10, pady=4,
+                   ).pack(side=LEFT, padx=(0, 6))
+
+        # Action buttons — row 2: scan / disconnect
+        action_row2 = Frame(right, bg=PANEL)
+        action_row2.pack(fill=X, pady=(0, 4))
+        for txt, cmd in (
+            ("Scan Active IP",  self._scan_active_now),
+            ("Rescan All",      self._scan_all_from_scratch),
+            ("Disconnect All",  self._disconnect_all_action),
+        ):
+            Button(action_row2, text=txt, command=cmd,
                    bg=BTN_BG, fg=BTN_FG, activebackground=ACCENT,
                    activeforeground=BTN_FG, relief="flat",
                    font=("Helvetica", 9), cursor="hand2", padx=10, pady=4,
@@ -374,11 +380,8 @@ class SurfGuardApp:
                 self.location_labels[name].configure(text=f"  IP NOT FOUND  {st.get('subnet', '?.?.?')}.?")
                 self.location_buttons[name].configure(bg=NOTFOUND_BG, fg=BTN_FG, state="disabled")
             else:
-                chosen_x = self._get_chosen_x(st)
-                endpoint = f"{st.get('subnet', '0.0.0')}.{chosen_x}:{loc.endpoint_port}"
-                low_x = st.get('low_x', '?')
-                high_x = st.get('high_x', '?')
-                mode = "H" if self.use_high_ip.get() else "L"
+                current_x = int(st.get('current_x', 0))
+                endpoint = f"{st.get('subnet', '0.0.0')}.{current_x}:{loc.endpoint_port}"
                 if active == name:
                     status_txt = "\u25cf CONNECTED"
                     btn_bg = CONNECTED_BG
@@ -386,7 +389,7 @@ class SurfGuardApp:
                     status_txt = "\u25cb disconnected"
                     btn_bg = DISCONNECTED_BG
                 self.location_labels[name].configure(
-                    text=f"  {status_txt}  {endpoint} [{mode}]  (L:{low_x} H:{high_x})"
+                    text=f"  {status_txt}  {endpoint}"
                 )
                 self.location_buttons[name].configure(bg=btn_bg, fg=BTN_FG, state="normal")
 
@@ -397,15 +400,6 @@ class SurfGuardApp:
             return
         self._save_private_key(key)
         self._set_status("Private key saved")
-
-    def _toggle_ip_mode(self) -> None:
-        use_high = self.use_high_ip.get()
-        self.state["use_high_ip"] = use_high
-        for name, st in self.state["locations"].items():
-            st["current_x"] = self._get_chosen_x(st)
-        self._save_state()
-        self._refresh_ui()
-        self._set_status(f"IP mode: {'High (x+127)' if use_high else 'Low (x)'}")
 
     def _save_subnets_action(self) -> None:
         pattern = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}$")
@@ -436,9 +430,18 @@ class SurfGuardApp:
         threading.Thread(target=_run, daemon=True).start()
 
     def _scan_all_from_scratch(self) -> None:
-        """Full rescan all locations from current_x through the whole range."""
+        """Disconnect all VPNs, then full rescan all locations."""
         def _run():
-            self._pre_scan_disconnect_if_needed()
+            # Disconnect all active VPNs first to avoid double-VPN probe issues
+            interfaces = self._list_wg_interfaces()
+            if interfaces and self._is_root():
+                self._set_status("Rescan: disconnecting all VPNs...")
+                for iface in interfaces:
+                    self._teardown_interface(iface)
+                self.active_location = None
+                self._save_state()
+                self._refresh_ui()
+
             for name in self._ordered_names():
                 self.scanning_locations.add(name)
             self._refresh_ui()
@@ -451,8 +454,8 @@ class SurfGuardApp:
                     subnet = st["subnet"]
                     current_x = int(st.get("current_x", 2))
                     self._set_status(f"Rescan: {name} ({subnet}.x from {current_x})...")
-                    best_x = self._find_best_x(subnet, current_x)
-                    self._apply_scan_result(name, best_x, reconnect=(self.active_location == name))
+                    best_x = self._find_best_x(name, subnet, current_x)
+                    self._apply_scan_result(name, best_x, reconnect=False)
                 except Exception as exc:
                     logging.exception("Rescan error for %s: %s", name, exc)
                 finally:
@@ -489,7 +492,8 @@ class SurfGuardApp:
             attempts.append((["wg-quick", "down", str(generated_conf)], f"config {generated_conf}"))
 
         attempts.append((["wg-quick", "down", iface], f"interface {iface}"))
-        attempts.append((["ip", "link", "delete", "dev", iface], f"ip link delete {iface}"))
+        if IS_LINUX:
+            attempts.append((["ip", "link", "delete", "dev", iface], f"ip link delete {iface}"))
 
         outputs: list[str] = []
         for cmd, label in attempts:
@@ -547,17 +551,30 @@ class SurfGuardApp:
         self._save_state()
 
     def _startup_scan_all(self) -> None:
-        """Scan all locations for the correct x on startup, one at a time."""
-        self._set_status("Startup: scanning all locations for current endpoints...")
+        """Quick startup: check last-known-good x per location; full scan only if it fails."""
+        self._set_status("Startup: verifying last-known endpoints...")
         for name in self._ordered_names():
             if self.stop_event.is_set():
                 break
             try:
                 st = self.state["locations"][name]
                 subnet = st["subnet"]
-                current_x = int(st["current_x"])
+                last_good = int(st.get("last_known_good_x", 0))
+                if 2 <= last_good <= 255:
+                    endpoint_ip = f"{subnet}.{last_good}"
+                    self._set_status(f"Startup: checking {name} ({endpoint_ip})...")
+                    if self._probe_endpoint_with_test_tunnel(name, endpoint_ip):
+                        logging.info("[STARTUP] %s: last-known-good .%d OK", name, last_good)
+                        st["current_x"] = last_good
+                        self._save_state()
+                        self.scanning_locations.discard(name)
+                        self._refresh_ui()
+                        continue
+                    logging.info("[STARTUP] %s: last-known-good .%d failed, running full scan", name, last_good)
+                # Last good unknown or failed — full scan (fast mode, no VPN active at startup)
+                current_x = int(st.get("current_x", 2))
                 self._set_status(f"Startup scan: {name} ({subnet}.x)...")
-                best_x = self._find_best_x(subnet, current_x)
+                best_x = self._find_best_x(name, subnet, current_x, fast=True)
                 self._apply_scan_result(name, best_x, reconnect=False)
             except Exception as exc:
                 logging.exception("Startup scan error for %s: %s", name, exc)
@@ -566,13 +583,22 @@ class SurfGuardApp:
                 self._refresh_ui()
         self._set_status("Startup scan complete.")
 
-    def _generate_runtime_conf(self, name: str) -> Path:
+    def _generate_runtime_conf(
+        self,
+        name: str,
+        *,
+        interface_name: str | None = None,
+        override_endpoint_ip: str | None = None,
+        override_allowed_ips: str | None = None,
+    ) -> Path:
         if name not in self.locations:
             raise ValueError(f"Unknown location: {name}")
 
         loc = self.locations[name]
         st = self.state["locations"][name]
-        endpoint_ip = f"{st['subnet']}.{self._get_chosen_x(st)}"
+        endpoint_ip = override_endpoint_ip or f"{st['subnet']}.{int(st['current_x'])}"
+        allowed_ips = override_allowed_ips or loc.allowed_ips
+        iface = interface_name or name
 
         content = (
             "#\n"
@@ -584,15 +610,228 @@ class SurfGuardApp:
             f"DNS = {loc.dns}\n"
             "[Peer]\n"
             f"PublicKey = {loc.public_key}\n"
-            f"AllowedIPs = {loc.allowed_ips}\n"
+            f"AllowedIPs = {allowed_ips}\n"
             f"Endpoint = {endpoint_ip}:{loc.endpoint_port}\n"
         )
 
-        out = GEN_DIR / f"{name}.conf"
+        out = GEN_DIR / f"{iface}.conf"
         out.write_text(content, encoding="utf-8")
         if not IS_WINDOWS:
             os.chmod(out, 0o600)
         return out
+
+    def _derive_probe_allowed_ip(self, loc: LocationConfig) -> str:
+        """Best-effort guess of peer tunnel IP from local interface IP (x.x.x.1/32)."""
+        first_addr = loc.address.split(",")[0].strip()
+        local_ip = first_addr.split("/", 1)[0].strip()
+        parts = local_ip.split(".")
+        if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+            return f"{parts[0]}.{parts[1]}.{parts[2]}.1/32"
+        return "10.0.0.1/32"
+
+    def _derive_probe_peer_ip(self, loc: LocationConfig) -> str:
+        """Return just the peer tunnel IP without prefix length."""
+        return self._derive_probe_allowed_ip(loc).split("/")[0]
+
+    def _wait_for_recent_handshake(self, iface: str, peer_public_key: str, max_wait_s: int) -> bool:
+        deadline = time.time() + max_wait_s
+        while time.time() < deadline:
+            age = self._latest_handshake_age(iface, peer_public_key)
+            if age is not None and age <= HANDSHAKE_MAX_AGE_SECONDS:
+                return True
+            time.sleep(1)
+        return False
+
+    def _generate_probe_wg_conf(self, name: str, endpoint_ip: str, allowed_ip: str, iface: str) -> Path:
+        """Generate a wg setconf-compatible file for isolated probe interfaces."""
+        if name not in self.locations:
+            raise ValueError(f"Unknown location: {name}")
+
+        loc = self.locations[name]
+        content = (
+            "[Interface]\n"
+            f"PrivateKey = {self.private_key}\n"
+            "[Peer]\n"
+            f"PublicKey = {loc.public_key}\n"
+            f"AllowedIPs = {allowed_ip}\n"
+            f"Endpoint = {endpoint_ip}:{loc.endpoint_port}\n"
+            "PersistentKeepalive = 5\n"
+        )
+
+        out = GEN_DIR / f"{iface}.wg.conf"
+        out.write_text(content, encoding="utf-8")
+        if not IS_WINDOWS:
+            os.chmod(out, 0o600)
+        return out
+
+    def _generate_probe_quick_conf(self, name: str, endpoint_ip: str, allowed_ip: str, iface: str) -> Path:
+        """Generate a wg-quick probe config that avoids host route/DNS changes."""
+        if name not in self.locations:
+            raise ValueError(f"Unknown location: {name}")
+
+        loc = self.locations[name]
+        content = (
+            "[Interface]\n"
+            f"PrivateKey = {self.private_key}\n"
+            "Table = off\n"
+            "[Peer]\n"
+            f"PublicKey = {loc.public_key}\n"
+            f"AllowedIPs = {allowed_ip}\n"
+            f"Endpoint = {endpoint_ip}:{loc.endpoint_port}\n"
+            "PersistentKeepalive = 15\n"
+        )
+
+        out = GEN_DIR / f"{iface}.conf"
+        out.write_text(content, encoding="utf-8")
+        if not IS_WINDOWS:
+            os.chmod(out, 0o600)
+        return out
+
+    def _probe_endpoint_with_test_tunnel_linux(self, name: str, endpoint_ip: str) -> bool:
+        """Linux probe via ip link + wg setconf — zero impact on main routing table.
+
+        Steps:
+          1. ip link add  (raw WireGuard interface, no address, no routes)
+          2. wg setconf   (peer config + PersistentKeepalive=5)
+          3. ip link set up
+          4. UDP socket bound with SO_BINDTODEVICE → WG initiates handshake immediately
+          5. wg show latest-handshakes — check success within HANDSHAKE_PROBE_WAIT_SECONDS
+          6. ip link delete (always cleaned up)
+
+        Using SO_BINDTODEVICE bypasses the routing table entirely; no route entries are
+        added or removed so internet traffic is completely unaffected.
+        """
+        if name not in self.locations:
+            return False
+
+        loc = self.locations[name]
+        iface = f"{name}{PROBE_INTERFACE_SUFFIX}"
+        peer_ip = self._derive_probe_peer_ip(loc)
+        wg_conf = self._generate_probe_wg_conf(name, endpoint_ip, f"{peer_ip}/32", iface)
+
+        logging.info("[PROBE] %s: testing %s (tunnel peer %s)", name, endpoint_ip, peer_ip)
+
+        try:
+            # Clean up any leftover probe interface from a previous run.
+            self._run_cmd(["ip", "link", "delete", "dev", iface], timeout=5)
+
+            r = self._run_cmd(["ip", "link", "add", "dev", iface, "type", "wireguard"], timeout=10)
+            if r.returncode != 0:
+                logging.warning("[PROBE] ip link add failed: %s", r.stderr.strip())
+                return False
+
+            r = self._run_cmd(["wg", "setconf", iface, str(wg_conf)], timeout=10)
+            if r.returncode != 0:
+                logging.warning("[PROBE] wg setconf failed: %s", r.stderr.strip())
+                return False
+
+            r = self._run_cmd(["ip", "link", "set", "up", "dev", iface], timeout=5)
+            if r.returncode != 0:
+                logging.warning("[PROBE] ip link set up failed: %s", r.stderr.strip())
+                return False
+
+            # Force an immediate handshake attempt by sending a UDP datagram bound
+            # directly to the probe interface (SO_BINDTODEVICE).  The packet itself
+            # will fail silently if the tunnel peer is unreachable — that is fine;
+            # WireGuard will still initiate the handshake attempt.
+            _SO_BINDTODEVICE = getattr(socket, "SO_BINDTODEVICE", 25)
+            _sock = None
+            try:
+                _sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                _sock.setsockopt(socket.SOL_SOCKET, _SO_BINDTODEVICE, (iface + "\0").encode())
+                _sock.settimeout(0.1)
+                _sock.sendto(b"\x00" * 16, (peer_ip, 1))
+            except Exception as exc:
+                logging.debug("[PROBE] socket trigger (expected): %s", exc)
+            finally:
+                if _sock is not None:
+                    try:
+                        _sock.close()
+                    except Exception:
+                        pass
+
+            ok = self._wait_for_recent_handshake(iface, loc.public_key, HANDSHAKE_PROBE_WAIT_SECONDS)
+            logging.info("[PROBE] %s  %s", "HANDSHAKE OK " if ok else "no handshake  ", endpoint_ip)
+            return ok
+        finally:
+            self._run_cmd(["ip", "link", "delete", "dev", iface], timeout=5)
+            try:
+                wg_conf.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _probe_endpoint_with_wgquick_table_off(self, name: str, endpoint_ip: str) -> bool:
+        """Portable probe using wg-quick with Table=off to avoid internet interruption.
+
+        Works on Linux and macOS — does not rely on Linux-specific `ip link` or
+        SO_BINDTODEVICE. Safer but slightly slower than the native Linux probe.
+        """
+        if name not in self.locations:
+            return False
+
+        loc = self.locations[name]
+        iface = f"{name}{PROBE_INTERFACE_SUFFIX}"
+        allowed_ip = self._derive_probe_allowed_ip(loc)
+        conf = self._generate_probe_quick_conf(name, endpoint_ip, allowed_ip, iface)
+
+        try:
+            self._teardown_interface(iface)
+            ok, out = self._wg_quick_up(conf)
+            if not ok:
+                logging.warning("Probe wg-quick(Table=off) failed for %s via %s: %s", name, endpoint_ip, out)
+                return False
+            return self._wait_for_recent_handshake(iface, loc.public_key, HANDSHAKE_PROBE_WAIT_SECONDS)
+        finally:
+            self._wg_quick_down(conf)
+            self._teardown_interface(iface)
+            try:
+                conf.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _probe_endpoint_with_test_tunnel(self, name: str, endpoint_ip: str) -> bool:
+        """Handshake probe on isolated interface without touching active tunnel."""
+        if name not in self.locations:
+            return False
+        if not self._is_root():
+            # Graceful fallback when running without privileges.
+            return self._ping_ip_confirmed(endpoint_ip)
+
+        if IS_LINUX:
+            return self._probe_endpoint_with_test_tunnel_linux(name, endpoint_ip)
+
+        if IS_MAC:
+            # macOS uses userspace wireguard-go (no kernel wireguard module and
+            # no SO_BINDTODEVICE), so the native Linux probe cannot run. Fall
+            # back to the portable wg-quick Table=off probe, which is safe
+            # because it adds no host routes.
+            return self._probe_endpoint_with_wgquick_table_off(name, endpoint_ip)
+
+        loc = self.locations[name]
+        iface = f"{name}{PROBE_INTERFACE_SUFFIX}"
+        allowed_ip = self._derive_probe_allowed_ip(loc)
+        conf = self._generate_runtime_conf(
+            name,
+            interface_name=iface,
+            override_endpoint_ip=endpoint_ip,
+            override_allowed_ips=allowed_ip,
+        )
+
+        try:
+            # Ensure stale probe interface is gone first.
+            self._teardown_interface(iface)
+            ok, out = self._wg_quick_up(conf)
+            if not ok:
+                logging.warning("Probe up failed for %s via %s: %s", name, endpoint_ip, out)
+                return False
+            return self._wait_for_recent_handshake(iface, loc.public_key, HANDSHAKE_PROBE_WAIT_SECONDS)
+        finally:
+            self._wg_quick_down(conf)
+            self._teardown_interface(iface)
+            try:
+                conf.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _wg_quick_up(self, conf_path: Path) -> tuple[bool, str]:
         if IS_WINDOWS:
@@ -680,6 +919,49 @@ class SurfGuardApp:
             return True
         return self._ping_ip(ip, timeout_s)
 
+    def _fast_ping_candidates(self, subnet: str, start_x: int, end_x: int) -> list[tuple[int, float]]:
+        """Return (x, avg_rtt_ms) pairs for responsive hosts, sorted by RTT ascending.
+
+        Uses icmplib multiping for accurate RTT data; returns empty list if unavailable.
+        """
+        if multiping is None:
+            return []
+
+        if start_x > end_x:
+            return []
+
+        addresses = [f"{subnet}.{x}" for x in range(start_x, end_x + 1)]
+        if not addresses:
+            return []
+
+        logging.info("[STEP 1] Multiping %s.%d-%d (%d addresses)...", subnet, start_x, end_x, len(addresses))
+
+        try:
+            hosts = multiping(
+                addresses,
+                count=2,
+                interval=0.1,
+                timeout=0.4,
+                concurrent_tasks=128,
+                privileged=self._is_root(),
+            )
+        except Exception as exc:
+            logging.warning("[STEP 1] Multiping failed for %s.%d-%d: %s", subnet, start_x, end_x, exc)
+            return []
+
+        results: list[tuple[int, float]] = []
+        for host in hosts:
+            if not host.is_alive:
+                continue
+            try:
+                x = int(host.address.rsplit(".", 1)[1])
+                results.append((x, host.avg_rtt))
+            except (ValueError, IndexError):
+                continue
+        results.sort(key=lambda t: t[1])  # lowest RTT first
+        logging.info("[STEP 1] Alive IPs (%d): %s", len(results), [f"{subnet}.{x}({rtt:.0f}ms)" for x, rtt in results])
+        return results
+
     def _internet_ok(self) -> bool:
         return self._ping_ip(PING_TARGET, timeout_s=1)
 
@@ -742,147 +1024,119 @@ class SurfGuardApp:
                 time.sleep(0.3)
         return True  # all 3 failed — confirmed edge
 
-    def _find_best_x(self, subnet: str, current_x: int) -> tuple[int, int] | None:
-        """Scan a.b.c.x (x=2..127) to find low_x where low_x responds, low_x+1 fails,
-        and high_x = low_x+127 responds.
+    def _find_best_x(self, name: str, subnet: str, current_x: int, *, fast: bool = False) -> int | None:
+        """Scan for working endpoints.
 
-        Starts from current_x (last known position) and scans to 127,
-        then wraps back to 2 if needed.  If high verification fails,
-        resume coarse +5 search for the next cluster.
-        Returns (low_x, high_x) or None if no verified pair found.
+        fast=True:   return as soon as the FIRST working endpoint is found (startup).
+        fast=False:  collect multiple working endpoints, rank by RTT (rescan all).
         """
-        start = current_x if 2 <= current_x <= 127 else 2
-        # Build scan order: [start..127] then [2..start-1]
-        scan_range = list(range(start, 128)) + list(range(2, start))
-        # Index of x=127 in scan_range (last stop before the wrap-around begins)
-        boundary_idx = 127 - start  # index of value 127 in the first portion
+        MAX_WORKING = 5
+        start = current_x if 2 <= current_x <= 255 else 2
+        scan_range = list(range(start, 256)) + list(range(2, start))
+        mode = "Fast" if fast else "Full"
 
-        i = 0
-        while i < len(scan_range):
-            x = scan_range[i]
-            # Coarse: jump by 5 to find any live x
-            self._set_status(f"Scanning {subnet}.{x}...")
-            if not self._ping_ip_confirmed(f"{subnet}.{x}"):
-                next_i = i + 5
-                # Always land on x=127 before crossing into the wrapped portion.
-                # Without this a +5 jump from e.g. x=125 skips 126-127 and
-                # lands directly in [2..start-1], missing a cluster near 127.
-                if i < boundary_idx < next_i:
-                    next_i = boundary_idx
-                i = next_i
-                continue
+        logging.info("[SCAN] === %s scan %s  subnet=%s.2-255  start_x=%d ===", mode, name, subnet, start)
 
-            # Fine: walk +1 to find the edge where x responds and x+1 fails
-            low_x = x
-            i += 1
-            cluster_wraps = False
-            while i < len(scan_range):
-                nx = scan_range[i]
-                # Only fine-walk consecutive values (no wrap boundary in the middle)
-                if nx != low_x + 1:
-                    # If we walked to 127, check whether 128 also responds
-                    if low_x == 127 and self._ping_ip_confirmed(f"{subnet}.128"):
-                        self._set_status(
-                            f"Cluster extends past 127 ({subnet}.128 responds), resuming coarse from x=2..."
-                        )
-                        cluster_wraps = True
-                    break
-                if self._ping_ip_confirmed(f"{subnet}.{nx}"):
-                    low_x = nx
-                    i += 1
-                else:
-                    # Edge candidate: confirm with 3x retry, 1s gaps
-                    if self._ping_ip_edge_failed(f"{subnet}.{nx}"):
-                        break
-                    # Retry said it actually responded — keep walking
-                    low_x = nx
-                    i += 1
+        # Step 1: multiping full range → (x, avg_rtt_ms) sorted by RTT
+        self._set_status(f"[Step 1] Multiping {subnet}.2-255...")
+        alive_with_rtt = self._fast_ping_candidates(subnet, 2, 255)
+        rtt_map: dict[int, float] = {x: rtt for x, rtt in alive_with_rtt}
+        alive_set = set(rtt_map)
 
-            if cluster_wraps:
-                continue  # skip verification, resume coarse scan from x=2
+        # Build candidate list: alive IPs in RTT order, or full range if no ICMP replies
+        if not alive_set:
+            logging.info("[SCAN] No ICMP responses — will WG-probe all %d addresses.", len(scan_range))
+            self._set_status(f"No ping replies; WG-probing all {len(scan_range)} IPs...")
+            candidates = scan_range
+        else:
+            candidates = [x for x, _ in alive_with_rtt]  # RTT-sorted order
+            logging.info("[SCAN] Step 2: WG-probing %d candidate(s)", len(candidates))
+            self._set_status(f"[Step 2] WG probing {len(candidates)} candidate(s)...")
 
-            # Verify: check low_x + 127 responds
-            high_x = low_x + 127
-            self._set_status(f"Verifying {subnet}.{high_x}...")
-            if high_x <= 255 and self._ping_ip_confirmed(f"{subnet}.{high_x}"):
-                self._set_status(f"Verified: low={low_x}, high={high_x}")
-                return (low_x, high_x)
+        # Step 2: WG-probe candidates
+        working: list[int] = []
+        for x in candidates:
+            if self.stop_event.is_set():
+                break
+            endpoint_ip = f"{subnet}.{x}"
+            self._set_status(f"[Step 2] WG probe {endpoint_ip}...")
+            if self._probe_endpoint_with_test_tunnel(name, endpoint_ip):
+                working.append(x)
+                logging.info("[SCAN] Working endpoint: %s (total: %d)", endpoint_ip, len(working))
+                if fast:
+                    break  # Fast mode: first hit is enough
+                if len(working) >= MAX_WORKING:
+                    break  # Collected enough
 
-            # High verification failed — resume coarse from current position
-            self._set_status(f"High verify failed at {subnet}.{high_x}, continuing search...")
-            i += 5
-
-        return None
-
-    def _find_next_x(self, subnet: str, current_low_x: int) -> tuple[int, int] | None:
-        """Quick runtime scan: walk +1 from current low_x to find the edge, verify high."""
-        if not self._ping_ip_confirmed(f"{subnet}.{current_low_x}"):
+        if not working:
+            logging.info("[SCAN] No working endpoint found for %s in %s.2-255", name, subnet)
             return None
 
-        low_x = current_low_x
-        x = current_low_x + 1
-        while x <= 127:
-            if self._ping_ip_confirmed(f"{subnet}.{x}"):
-                low_x = x
-                x += 1
-            else:
-                # Edge candidate: confirm with 3x retry, 1s gaps
-                if self._ping_ip_edge_failed(f"{subnet}.{x}"):
-                    break
-                # Retry said it actually responded — keep walking
-                low_x = x
-                x += 1
+        # Rank by RTT; endpoints without ICMP data sorted last
+        working_ranked = sorted(working, key=lambda x: rtt_map.get(x, float("inf")))
+        best_x = working_ranked[0]
+        rtt_info = [f"{subnet}.{x}({rtt_map.get(x, 0):.0f}ms)" for x in working_ranked]
+        logging.info("[SCAN] Working endpoints (by RTT): %s | selected: %s.%d", rtt_info, subnet, best_x)
+        self._set_status(f"Best: {subnet}.{best_x} ({len(working_ranked)} working found)")
+        return best_x
 
-        # If fine walk reached 127 and 128 also responds, cluster extends past scan range
-        if low_x == 127 and self._ping_ip_confirmed(f"{subnet}.128"):
-            return None  # need full rescan from x=2
+    def _find_next_x(self, name: str, subnet: str, current_x: int) -> int | None:
+        """Quick scan: multiping a small window, then WG-probe candidates."""
+        if not (2 <= current_x <= 255):
+            return None
 
-        high_x = low_x + 127
-        if high_x <= 255 and self._ping_ip_confirmed(f"{subnet}.{high_x}"):
-            return (low_x, high_x)
+        window_end = min(255, current_x + 16)
+        scan_range = list(range(current_x, window_end + 1))
+
+        logging.info("[QUICK] %s: ping window %s.%d-%d...", name, subnet, current_x, window_end)
+        self._set_status(f"[Quick Step 1] Multiping {subnet}.{current_x}-{window_end}...")
+        alive = {x for x, _ in self._fast_ping_candidates(subnet, current_x, window_end)}
+        candidates = [x for x in scan_range if x in alive]
+
+        if not candidates:
+            logging.info("[QUICK] No ping replies in window — probing all %d IPs.", len(scan_range))
+            candidates = scan_range
+        else:
+            logging.info("[QUICK] Candidates: %s", candidates)
+
+        for x in candidates:
+            endpoint_ip = f"{subnet}.{x}"
+            self._set_status(f"[Quick Step 2] WG probe {endpoint_ip}...")
+            if self._probe_endpoint_with_test_tunnel(name, endpoint_ip):
+                logging.info("[QUICK] Working endpoint: %s", endpoint_ip)
+                return x
+
         return None
 
-    def _get_chosen_x(self, st: dict) -> int:
-        """Return low_x or high_x based on the current IP mode toggle."""
-        if self.use_high_ip.get():
-            return int(st.get("high_x", st.get("current_x", 0)))
-        return int(st.get("low_x", st.get("current_x", 0)))
-
     def _has_valid_x(self, st: dict) -> bool:
-        """True if the scan has found a valid low_x (> 1)."""
-        low = int(st.get("low_x", 0))
-        return low > 1
+        """True if the scan has found a valid current_x (> 1)."""
+        return int(st.get("current_x", 0)) > 1
 
-    def _apply_scan_result(self, name: str, result: tuple[int, int] | None, reconnect: bool) -> bool:
+    def _apply_scan_result(self, name: str, result: int | None, reconnect: bool) -> bool:
         if name not in self.locations:
             return False
 
         st = self.state["locations"][name]
-        old_x = self._get_chosen_x(st)
+        old_x = int(st.get("current_x", 0))
 
         if result is None:
-            st["low_x"] = 0
-            st["high_x"] = 0
             st["current_x"] = 0
             self._save_state()
             self._refresh_ui()
             self._set_status(f"No reachable endpoint found for {name}")
             return False
 
-        low_x, high_x = result
-        st["low_x"] = low_x
-        st["high_x"] = high_x
-        st["current_x"] = self._get_chosen_x(st)
-        st["last_known_good_x"] = st["current_x"]
+        st["current_x"] = result
+        st["last_known_good_x"] = result
         st["last_scan_at"] = int(time.time())
         self._save_state()
         self._refresh_ui()
 
-        new_x = st["current_x"]
+        new_x = result
         if new_x != old_x:
-            self._set_status(f"Updated {name}: low={low_x} high={high_x} (using {new_x})")
+            self._set_status(f"Updated {name}: x={new_x} (was {old_x})")
         else:
-            self._set_status(f"{name}: low={low_x} high={high_x} (unchanged at {new_x})")
+            self._set_status(f"{name}: x={new_x} (unchanged)")
 
         if reconnect and self._is_root():
             if new_x != old_x or self.active_location != name:
@@ -899,18 +1153,49 @@ class SurfGuardApp:
 
         return True
 
-    def _pre_scan_disconnect_if_needed(self) -> None:
-        """If internet is down while VPN is active, disconnect VPN before scanning."""
-        if not self.active_location:
+    def _disconnect_all_action(self) -> None:
+        """Tear down all active WireGuard interfaces."""
+        if not self._is_root():
+            if IS_WINDOWS:
+                messagebox.showwarning(
+                    "Admin required",
+                    "WireGuard commands require Administrator rights.",
+                )
+            else:
+                messagebox.showwarning(
+                    "Root required",
+                    "WireGuard commands require root. Run app with sudo.",
+                )
             return
-        if not self._internet_ok():
-            self._set_status("Internet unreachable — disconnecting VPN before scan...")
-            self._disconnect_active()
-            self._refresh_ui()
+
+        def _run() -> None:
+            interfaces = self._list_wg_interfaces()
+            if not interfaces:
+                self._set_status("No active WireGuard interfaces to disconnect.")
+                return
+            failed: list[str] = []
+            for iface in interfaces:
+                ok, detail = self._teardown_interface(iface)
+                if not ok:
+                    failed.append(f"{iface} ({detail})")
+            self.active_location = None
             self._save_state()
+            self._refresh_ui()
+            if failed:
+                self._set_status(f"Disconnect all incomplete. Failed: {', '.join(failed)}")
+            else:
+                self._set_status(f"Disconnected all WireGuard interfaces ({len(interfaces)}).")
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _pre_scan_disconnect_if_needed(self) -> None:
+        """Keep active VPN up during scans to avoid disrupting ongoing internet use."""
+        # Handshake probes now use isolated probe interfaces (ip link + wg setconf on Linux),
+        # so we avoid proactively tearing down the active tunnel before scanning.
+        return
 
     def _recover_endpoint_quick(self, name: str, reconnect: bool = False) -> bool:
-        """Runtime recovery: fast +1 walk from current low_x."""
+        """Runtime recovery: fast +1 walk from current_x."""
         if name not in self.locations:
             return False
         self._pre_scan_disconnect_if_needed()
@@ -919,12 +1204,12 @@ class SurfGuardApp:
         try:
             st = self.state["locations"][name]
             subnet = st["subnet"]
-            low_x = int(st.get("low_x", st.get("current_x", 2)))
-            self._set_status(f"Quick scan for {name} ({subnet}.{low_x}+)...")
-            result = self._find_next_x(subnet, low_x)
+            current_x = int(st.get("current_x", 2))
+            self._set_status(f"Quick scan for {name} ({subnet}.{current_x}+)...")
+            result = self._find_next_x(name, subnet, current_x)
             if result is None:
                 self._set_status(f"Quick scan failed for {name}, falling back to full scan...")
-                result = self._find_best_x(subnet, low_x)
+                result = self._find_best_x(name, subnet, current_x, fast=True)
             return self._apply_scan_result(name, result, reconnect)
         finally:
             self.scanning_locations.discard(name)
@@ -941,7 +1226,7 @@ class SurfGuardApp:
             subnet = st["subnet"]
             current_x = int(st["current_x"])
             self._set_status(f"Full scan for {name} ({subnet}.x)...")
-            best_x = self._find_best_x(subnet, current_x)
+            best_x = self._find_best_x(name, subnet, current_x, fast=True)
             return self._apply_scan_result(name, best_x, reconnect)
         finally:
             self.scanning_locations.discard(name)
@@ -965,45 +1250,12 @@ class SurfGuardApp:
                 self.stop_event.wait(CHECK_INTERVAL_SECONDS)
 
     def _periodic_refresh_loop(self) -> None:
-        while not self.stop_event.is_set():
-            try:
-                for name in self._ordered_names():
-                    st = self.state["locations"].get(name, {})
-                    subnet = st.get("subnet", "")
-                    low_x = int(st.get("low_x", 0))
-                    if not subnet or low_x <= 0:
-                        continue
+        """Placeholder — no background probing while VPN may be active.
 
-                    # Check if low_x is still alive
-                    if not self._ping_ip_confirmed(f"{subnet}.{low_x}"):
-                        continue
-
-                    # Check if low_x+1 now responds (IP incremented)
-                    next_low = low_x + 1
-                    if next_low > 127:
-                        continue
-
-                    if self._ping_ip_confirmed(f"{subnet}.{next_low}"):
-                        next_high = next_low + 127
-                        st["low_x"] = next_low
-                        if next_high <= 255 and self._ping_ip_confirmed(f"{subnet}.{next_high}"):
-                            st["high_x"] = next_high
-                        else:
-                            st["high_x"] = next_low
-                        st["current_x"] = self._get_chosen_x(st)
-                        st["last_known_good_x"] = st["current_x"]
-                        st["last_scan_at"] = int(time.time())
-                        self._save_state()
-                        self._refresh_ui()
-                        self._set_status(
-                            f"Periodic: {name} bumped low:{low_x}->{next_low} high:{st['high_x']}"
-                        )
-
-                self._set_status("Periodic refresh complete")
-            except Exception as exc:  # pragma: no cover
-                logging.exception("Periodic refresh error: %s", exc)
-            finally:
-                self.stop_event.wait(PERIODIC_REFRESH_SECONDS)
+        Use 'Rescan All' (which disconnects VPN first) for a full re-scan."""
+        # Probing while a global VPN is active causes double-encapsulation
+        # failures, so this loop is intentionally idle.
+        self.stop_event.wait()
 
     def _on_close(self) -> None:
         self.stop_event.set()

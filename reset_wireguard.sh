@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
-SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
+# Portable symlink-safe path resolution (works on Linux and macOS).
+# Avoid `readlink -f`, which is unavailable on older macOS releases.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -h "$SOURCE" ]; do
+  SCRIPT_DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ $SOURCE != /* ]] && SOURCE="$SCRIPT_DIR/$SOURCE"
+done
+SCRIPT_DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename "$SOURCE")"
 GEN_DIR="$SCRIPT_DIR/generated"
+
+OS_NAME="$(uname -s)"
 
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   exec sudo --preserve-env=HOME,PATH "$SCRIPT_PATH" "$@"
@@ -29,7 +39,10 @@ for iface in "${ifaces[@]}"; do
     continue
   fi
 
-  ip link delete dev "$iface" || true
+  # `ip link delete` is Linux-only; macOS manages utunN devices automatically.
+  if [[ "$OS_NAME" == "Linux" ]]; then
+    ip link delete dev "$iface" || true
+  fi
  done
 
 echo "Remaining interfaces:"

@@ -1,13 +1,23 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 
-SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
-SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
-SELF_SCRIPT="$SCRIPT_DIR/$(basename -- "${BASH_SOURCE[0]}")"
+# --- Improved Path Discovery ---
+# This resolves the physical path even if the script is a symlink
+SOURCE="${BASH_SOURCE[0]}"
+while [ -h "$SOURCE" ]; do # resolve $SOURCE until the file is no longer a symlink
+  SCRIPT_DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ $SOURCE != /* ]] && SOURCE="$SCRIPT_DIR/$SOURCE" 
+done
+SCRIPT_DIR="$( cd -P "$( dirname "$SOURCE" )" >/dev/null 2>&1 && pwd )"
+# -------------------------------
+
+SELF_SCRIPT="$SCRIPT_DIR/$(basename "$SOURCE")"
 VENV_ACTIVATE="$SCRIPT_DIR/.venv/bin/activate"
 APP="$SCRIPT_DIR/surfguard.py"
 RESET_SCRIPT="$SCRIPT_DIR/reset_wireguard.sh"
 
+# Validation
 if [[ ! -f "$VENV_ACTIVATE" ]]; then
   echo "Error: venv activate script not found at $VENV_ACTIVATE"
   exit 1
@@ -18,17 +28,22 @@ if [[ ! -f "$APP" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$RESET_SCRIPT" ]]; then
-  echo "Error: reset script not found at $RESET_SCRIPT"
-  exit 1
-fi
-
-# If not root, re-run this script under sudo preserving workspace paths.
+# Elevate privileges if not root
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+  # We use "$SELF_SCRIPT" to ensure sudo runs the actual file, not the link
   exec sudo --preserve-env=HOME,PATH "$SELF_SCRIPT" "$@"
 fi
 
 # shellcheck disable=SC1090
 source "$VENV_ACTIVATE"
-"$RESET_SCRIPT"
-exec python "$APP" "$@"
+
+# Run reset script
+if [[ -f "$RESET_SCRIPT" ]]; then
+  bash "$RESET_SCRIPT"
+else
+  echo "Warning: Reset script not found at $RESET_SCRIPT, skipping..."
+fi
+
+# Use 'exec' to hand over control to Python
+python3 "$APP" "$@" & 
+disown

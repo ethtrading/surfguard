@@ -3,6 +3,8 @@
 # ------------------------------------------------------------
 # Runtime dependency (cross-platform ICMP ping):
 ping3>=4.0
+# Runtime dependency (fast batch ping scanning):
+icmplib>=3.0
 #
 # System packages required (install via apt, not pip):
 #   sudo apt install wireguard wireguard-tools   # wg-quick
