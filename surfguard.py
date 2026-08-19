@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from queue import Empty, Queue
 
 import ping3
 try:
@@ -57,6 +58,13 @@ HANDSHAKE_MAX_AGE_SECONDS = 180
 HANDSHAKE_PROBE_WAIT_SECONDS = 8
 PROBE_INTERFACE_SUFFIX = "-probe"
 
+# Scan scheduling: each location is scanned within a bounded per-pass budget.
+# If a location exceeds its budget it is skipped and retried after the other
+# locations, so one stuck location can never block the rest of the list.
+SCAN_LOCATION_BUDGET_SECONDS = 60   # max wall-clock per location per pass
+SCAN_MAX_ROUNDS = 3                 # passes through the deferred queue
+QUICK_SCAN_BUDGET_SECONDS = 40      # budget for health-monitor quick recovery
+
 IS_WINDOWS = platform.system().lower() == "windows"
 IS_MAC = platform.system().lower() == "darwin"
 IS_LINUX = platform.system().lower() == "linux"
@@ -68,7 +76,7 @@ _WG_EXE = (
 
 LOCATION_ORDER = [
     "jp-tok", "hk-hkg", "sg-sng", "tw-tai",
-    "de-ber", "uk-man", "ca-tor", "us-lax",
+    "de-ber", "ca-tor", "us-lax", "uk-man",
 ]
 
 
@@ -100,10 +108,16 @@ class SurfGuardApp:
         self.state = self._load_state()
         self.active_location: str | None = None
         self.private_key = self._load_private_key()
-        self.locations = self._load_locations()
         self.startup_notice = ""
         self.stop_event = threading.Event()
-        self.ui_lock = threading.Lock()
+        # Thread-safety primitives must exist before _load_locations(), which
+        # calls _save_state() and therefore _save_state's state_lock.
+        self.state_lock = threading.RLock()
+        self.bulk_scan_lock = threading.Lock()
+        self.ui_queue = Queue()
+        self.refresh_lock = threading.Lock()
+        self.refresh_pending = False
+        self.locations = self._load_locations()
 
         self.status_var = StringVar(value="Ready")
         self.key_var = StringVar(value=self.private_key)
@@ -115,6 +129,7 @@ class SurfGuardApp:
         self.scanning_locations: set[str] = set()
 
         self._build_ui()
+        self.root.after(40, self._drain_ui_queue)
         self._startup_sync_vpn_state()
 
         # Mark all locations as scanning and refresh UI before threads start
@@ -146,9 +161,42 @@ class SurfGuardApp:
             format="%(asctime)s [%(levelname)s] %(message)s",
         )
 
+    def _on_main_thread(self) -> bool:
+        return threading.current_thread() is threading.main_thread()
+
+    def _post_ui(self, fn, *args) -> None:
+        """Run a callable on the Tk main thread (thread-safe)."""
+        self.ui_queue.put((fn, args))
+
+    def _drain_ui_queue(self) -> None:
+        try:
+            while True:
+                fn, args = self.ui_queue.get_nowait()
+                try:
+                    fn(*args)
+                except Exception:  # pragma: no cover - defensive
+                    logging.exception("UI callback error")
+        except Empty:
+            pass
+        try:
+            self.root.after(40, self._drain_ui_queue)
+        except Exception:  # pragma: no cover - window may be closing
+            pass
+
+    def _schedule_refresh(self) -> None:
+        """Coalesce concurrent _refresh_ui() requests into a single UI update."""
+        with self.refresh_lock:
+            if self.refresh_pending:
+                return
+            self.refresh_pending = True
+        self._post_ui(self._refresh_ui)
+
     def _set_status(self, text: str) -> None:
-        self.status_var.set(text)
         logging.info(text)
+        if self._on_main_thread():
+            self.status_var.set(text)
+        else:
+            self._post_ui(self.status_var.set, text)
 
     def _load_state(self) -> dict:
         if STATE_FILE.exists():
@@ -159,8 +207,9 @@ class SurfGuardApp:
         return {"locations": {}, "active_location": None}
 
     def _save_state(self) -> None:
-        self.state["active_location"] = self.active_location
-        STATE_FILE.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
+        with self.state_lock:
+            self.state["active_location"] = self.active_location
+            STATE_FILE.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
 
     def _load_private_key(self) -> str:
         if not PRIVATE_KEY_FILE.exists():
@@ -360,6 +409,10 @@ class SurfGuardApp:
         status_bar.pack(side=TOP, fill=X)
 
     def _refresh_ui(self) -> None:
+        if not self._on_main_thread():
+            self._schedule_refresh()
+            return
+        self.refresh_pending = False
         CONNECTED_BG   = "#1e6b3c"   # dark green
         DISCONNECTED_BG = "#3b3b52"  # default button
         SCANNING_BG    = "#4a4a60"   # muted
@@ -430,7 +483,7 @@ class SurfGuardApp:
         threading.Thread(target=_run, daemon=True).start()
 
     def _scan_all_from_scratch(self) -> None:
-        """Disconnect all VPNs, then full rescan all locations."""
+        """Disconnect all VPNs, then fully rescan all locations."""
         def _run():
             # Disconnect all active VPNs first to avoid double-VPN probe issues
             interfaces = self._list_wg_interfaces()
@@ -442,25 +495,8 @@ class SurfGuardApp:
                 self._save_state()
                 self._refresh_ui()
 
-            for name in self._ordered_names():
-                self.scanning_locations.add(name)
-            self._refresh_ui()
-            self._set_status("Rescan all locations...")
-            for name in self._ordered_names():
-                if self.stop_event.is_set():
-                    break
-                try:
-                    st = self.state["locations"][name]
-                    subnet = st["subnet"]
-                    current_x = int(st.get("current_x", 2))
-                    self._set_status(f"Rescan: {name} ({subnet}.x from {current_x})...")
-                    best_x = self._find_best_x(name, subnet, current_x)
-                    self._apply_scan_result(name, best_x, reconnect=False)
-                except Exception as exc:
-                    logging.exception("Rescan error for %s: %s", name, exc)
-                finally:
-                    self.scanning_locations.discard(name)
-                    self._refresh_ui()
+            with self.bulk_scan_lock:
+                self._scan_all_locations(verify_last_good=False, fast=False, label="Rescan")
             self._set_status("Rescan all complete.")
         threading.Thread(target=_run, daemon=True).start()
 
@@ -551,37 +587,124 @@ class SurfGuardApp:
         self._save_state()
 
     def _startup_scan_all(self) -> None:
-        """Quick startup: check last-known-good x per location; full scan only if it fails."""
-        self._set_status("Startup: verifying last-known endpoints...")
-        for name in self._ordered_names():
+        """Verify last-known endpoints and scan any that fail, in the background."""
+        self._set_status("Startup: verifying endpoints...")
+        with self.bulk_scan_lock:
+            self._scan_all_locations(verify_last_good=True, fast=True, label="Startup")
+        self._set_status("Startup scan complete.")
+
+    def _scan_all_locations(self, *, verify_last_good: bool, fast: bool, label: str) -> None:
+        """Scan every location using a deferred queue.
+
+        Each location gets a bounded per-pass budget (SCAN_LOCATION_BUDGET_SECONDS).
+        A location that does not resolve within its budget is skipped and retried
+        after the remaining locations, so a stuck location cannot block the rest
+        of the list. Skipped locations are retried at the end, up to
+        SCAN_MAX_ROUNDS passes in total.
+        """
+        names = self._ordered_names()
+        for name in names:
+            self.scanning_locations.add(name)
+        self._refresh_ui()
+
+        pending = list(names)
+        rounds = 0
+        while pending and not self.stop_event.is_set():
+            rounds += 1
+            deferred: list[str] = []
+            for name in pending:
+                if self.stop_event.is_set():
+                    break
+                deadline = time.time() + SCAN_LOCATION_BUDGET_SECONDS
+                try:
+                    done = self._scan_one_location(
+                        name,
+                        verify_last_good=verify_last_good and rounds == 1,
+                        fast=fast,
+                        deadline=deadline,
+                        label=label,
+                    )
+                except Exception:  # pragma: no cover - keep the loop alive
+                    logging.exception("%s scan error for %s", label, name)
+                    self._finalize_unresolved(name)
+                    continue
+                if not done:
+                    deferred.append(name)
+
             if self.stop_event.is_set():
                 break
-            try:
-                st = self.state["locations"][name]
-                subnet = st["subnet"]
-                last_good = int(st.get("last_known_good_x", 0))
-                if 2 <= last_good <= 255:
-                    endpoint_ip = f"{subnet}.{last_good}"
-                    self._set_status(f"Startup: checking {name} ({endpoint_ip})...")
-                    if self._probe_endpoint_with_test_tunnel(name, endpoint_ip):
-                        logging.info("[STARTUP] %s: last-known-good .%d OK", name, last_good)
+            pending = deferred
+            if not pending or rounds >= SCAN_MAX_ROUNDS:
+                break
+            self._set_status(f"{label}: {len(pending)} location(s) deferred, retrying...")
+
+        if not self.stop_event.is_set():
+            for name in pending:
+                self._finalize_unresolved(name)
+        self._refresh_ui()
+
+    def _scan_one_location(
+        self, name: str, *, verify_last_good: bool, fast: bool, deadline: float, label: str
+    ) -> bool:
+        """Scan one location within `deadline`.
+
+        Returns True when the location is resolved (found an endpoint, or
+        confirmed none exist); False when it should be deferred to a later round.
+        """
+        st = self.state["locations"][name]
+        subnet = st["subnet"]
+
+        # 1) Cheap re-verify of the last-known-good endpoint.
+        if verify_last_good:
+            last_good = int(st.get("last_known_good_x", 0))
+            if 2 <= last_good <= 255:
+                if time.time() >= deadline:
+                    return False
+                endpoint_ip = f"{subnet}.{last_good}"
+                self._set_status(f"{label}: checking {name} ({endpoint_ip})...")
+                if self._probe_endpoint_with_test_tunnel(name, endpoint_ip):
+                    logging.info("[%s] %s: last-known-good .%d OK", label, name, last_good)
+                    with self.state_lock:
                         st["current_x"] = last_good
                         self._save_state()
-                        self.scanning_locations.discard(name)
-                        self._refresh_ui()
-                        continue
-                    logging.info("[STARTUP] %s: last-known-good .%d failed, running full scan", name, last_good)
-                # Last good unknown or failed — full scan (fast mode, no VPN active at startup)
-                current_x = int(st.get("current_x", 2))
-                self._set_status(f"Startup scan: {name} ({subnet}.x)...")
-                best_x = self._find_best_x(name, subnet, current_x, fast=True)
-                self._apply_scan_result(name, best_x, reconnect=False)
-            except Exception as exc:
-                logging.exception("Startup scan error for %s: %s", name, exc)
-            finally:
-                self.scanning_locations.discard(name)
-                self._refresh_ui()
-        self._set_status("Startup scan complete.")
+                    self.scanning_locations.discard(name)
+                    self._refresh_ui()
+                    return True
+                logging.info("[%s] %s: last-known-good .%d failed, running scan", label, name, last_good)
+
+        # 2) Bounded scan of the subnet.
+        current_x = int(st.get("current_x", 2))
+        self._set_status(f"{label} scan: {name} ({subnet}.x)...")
+        best_x, complete = self._find_best_x(name, subnet, current_x, fast=fast, deadline=deadline)
+
+        if best_x is not None:
+            self._apply_scan_result(name, best_x, reconnect=False)
+            self.scanning_locations.discard(name)
+            self._refresh_ui()
+            return True
+
+        if complete:
+            # Scanned the whole range without success — resolved negatively.
+            self._apply_scan_result(name, None, reconnect=False)
+            self.scanning_locations.discard(name)
+            self._refresh_ui()
+            return True
+
+        # Budget exhausted without a definitive answer — defer to a later round.
+        return False
+
+    def _finalize_unresolved(self, name: str) -> None:
+        """Mark a location unresolved after retries, keeping its last-known-good
+        endpoint so the button stays usable rather than being disabled."""
+        st = self.state["locations"][name]
+        last_good = int(st.get("last_known_good_x", 0))
+        with self.state_lock:
+            if 2 <= last_good <= 255:
+                st["current_x"] = last_good
+            self._save_state()
+        self.scanning_locations.discard(name)
+        self._refresh_ui()
+        logging.warning("[SCAN] %s: unresolved after retries; keeping last-known-good .%d", name, last_good)
 
     def _generate_runtime_conf(
         self,
@@ -1024,11 +1147,16 @@ class SurfGuardApp:
                 time.sleep(0.3)
         return True  # all 3 failed — confirmed edge
 
-    def _find_best_x(self, name: str, subnet: str, current_x: int, *, fast: bool = False) -> int | None:
-        """Scan for working endpoints.
+    def _find_best_x(
+        self, name: str, subnet: str, current_x: int, *, fast: bool = False, deadline: float | None = None
+    ) -> tuple[int | None, bool]:
+        """Scan for working endpoints. Returns ``(best_x, complete)``.
 
-        fast=True:   return as soon as the FIRST working endpoint is found (startup).
-        fast=False:  collect multiple working endpoints, rank by RTT (rescan all).
+        fast=True:   return as soon as the FIRST working endpoint is found.
+        fast=False:  collect multiple working endpoints, rank by RTT.
+        complete=True  means the scan reached a definitive answer (found an
+        endpoint, or exhausted all candidates); complete=False means it was cut
+        short by the deadline/stop flag before finding anything.
         """
         MAX_WORKING = 5
         start = current_x if 2 <= current_x <= 255 else 2
@@ -1055,8 +1183,13 @@ class SurfGuardApp:
 
         # Step 2: WG-probe candidates
         working: list[int] = []
+        complete = True
         for x in candidates:
             if self.stop_event.is_set():
+                complete = False
+                break
+            if deadline is not None and time.time() >= deadline:
+                complete = False
                 break
             endpoint_ip = f"{subnet}.{x}"
             self._set_status(f"[Step 2] WG probe {endpoint_ip}...")
@@ -1069,8 +1202,11 @@ class SurfGuardApp:
                     break  # Collected enough
 
         if not working:
-            logging.info("[SCAN] No working endpoint found for %s in %s.2-255", name, subnet)
-            return None
+            if not complete:
+                logging.info("[SCAN] %s: scan budget reached before finding an endpoint", name)
+            else:
+                logging.info("[SCAN] No working endpoint found for %s in %s.2-255", name, subnet)
+            return None, complete
 
         # Rank by RTT; endpoints without ICMP data sorted last
         working_ranked = sorted(working, key=lambda x: rtt_map.get(x, float("inf")))
@@ -1078,12 +1214,14 @@ class SurfGuardApp:
         rtt_info = [f"{subnet}.{x}({rtt_map.get(x, 0):.0f}ms)" for x in working_ranked]
         logging.info("[SCAN] Working endpoints (by RTT): %s | selected: %s.%d", rtt_info, subnet, best_x)
         self._set_status(f"Best: {subnet}.{best_x} ({len(working_ranked)} working found)")
-        return best_x
+        return best_x, True
 
-    def _find_next_x(self, name: str, subnet: str, current_x: int) -> int | None:
+    def _find_next_x(
+        self, name: str, subnet: str, current_x: int, *, deadline: float | None = None
+    ) -> tuple[int | None, bool]:
         """Quick scan: multiping a small window, then WG-probe candidates."""
         if not (2 <= current_x <= 255):
-            return None
+            return None, True
 
         window_end = min(255, current_x + 16)
         scan_range = list(range(current_x, window_end + 1))
@@ -1100,13 +1238,17 @@ class SurfGuardApp:
             logging.info("[QUICK] Candidates: %s", candidates)
 
         for x in candidates:
+            if self.stop_event.is_set():
+                return None, False
+            if deadline is not None and time.time() >= deadline:
+                return None, False
             endpoint_ip = f"{subnet}.{x}"
             self._set_status(f"[Quick Step 2] WG probe {endpoint_ip}...")
             if self._probe_endpoint_with_test_tunnel(name, endpoint_ip):
                 logging.info("[QUICK] Working endpoint: %s", endpoint_ip)
-                return x
+                return x, True
 
-        return None
+        return None, True
 
     def _has_valid_x(self, st: dict) -> bool:
         """True if the scan has found a valid current_x (> 1)."""
@@ -1116,21 +1258,23 @@ class SurfGuardApp:
         if name not in self.locations:
             return False
 
-        st = self.state["locations"][name]
-        old_x = int(st.get("current_x", 0))
+        with self.state_lock:
+            st = self.state["locations"][name]
+            old_x = int(st.get("current_x", 0))
+
+            if result is None:
+                st["current_x"] = 0
+            else:
+                st["current_x"] = result
+                st["last_known_good_x"] = result
+                st["last_scan_at"] = int(time.time())
+            self._save_state()
+
+        self._refresh_ui()
 
         if result is None:
-            st["current_x"] = 0
-            self._save_state()
-            self._refresh_ui()
             self._set_status(f"No reachable endpoint found for {name}")
             return False
-
-        st["current_x"] = result
-        st["last_known_good_x"] = result
-        st["last_scan_at"] = int(time.time())
-        self._save_state()
-        self._refresh_ui()
 
         new_x = result
         if new_x != old_x:
@@ -1195,7 +1339,7 @@ class SurfGuardApp:
         return
 
     def _recover_endpoint_quick(self, name: str, reconnect: bool = False) -> bool:
-        """Runtime recovery: fast +1 walk from current_x."""
+        """Runtime recovery: fast +1 walk from current_x, bounded by a deadline."""
         if name not in self.locations:
             return False
         self._pre_scan_disconnect_if_needed()
@@ -1205,18 +1349,27 @@ class SurfGuardApp:
             st = self.state["locations"][name]
             subnet = st["subnet"]
             current_x = int(st.get("current_x", 2))
+            deadline = time.time() + QUICK_SCAN_BUDGET_SECONDS
             self._set_status(f"Quick scan for {name} ({subnet}.{current_x}+)...")
-            result = self._find_next_x(name, subnet, current_x)
-            if result is None:
+            result, complete = self._find_next_x(name, subnet, current_x, deadline=deadline)
+            if result is None and complete:
                 self._set_status(f"Quick scan failed for {name}, falling back to full scan...")
-                result = self._find_best_x(name, subnet, current_x, fast=True)
-            return self._apply_scan_result(name, result, reconnect)
+                result, complete = self._find_best_x(name, subnet, current_x, fast=True, deadline=deadline)
+            if result is not None:
+                return self._apply_scan_result(name, result, reconnect)
+            if not complete:
+                # Ran out of budget before a definitive answer — keep the old
+                # endpoint so the active tunnel and UI stay put.
+                logging.info("[QUICK] %s: recovery budget reached; retrying next cycle", name)
+                self._set_status(f"{name}: recovery timed out, retrying next cycle")
+                return False
+            return self._apply_scan_result(name, None, reconnect)
         finally:
             self.scanning_locations.discard(name)
             self._refresh_ui()
 
     def _recover_endpoint_full(self, name: str, reconnect: bool = False) -> bool:
-        """Full scan: coarse+fine search with +127 verification."""
+        """Full scan for a single location, bounded by a deadline."""
         if name not in self.locations:
             return False
         self.scanning_locations.add(name)
@@ -1224,10 +1377,16 @@ class SurfGuardApp:
         try:
             st = self.state["locations"][name]
             subnet = st["subnet"]
-            current_x = int(st["current_x"])
+            current_x = int(st.get("current_x", 0))
+            deadline = time.time() + SCAN_LOCATION_BUDGET_SECONDS
             self._set_status(f"Full scan for {name} ({subnet}.x)...")
-            best_x = self._find_best_x(name, subnet, current_x, fast=True)
-            return self._apply_scan_result(name, best_x, reconnect)
+            best_x, complete = self._find_best_x(name, subnet, current_x, fast=True, deadline=deadline)
+            if best_x is not None:
+                return self._apply_scan_result(name, best_x, reconnect)
+            if not complete:
+                self._set_status(f"{name}: scan timed out; keeping last known endpoint")
+                return False
+            return self._apply_scan_result(name, None, reconnect)
         finally:
             self.scanning_locations.discard(name)
             self._refresh_ui()
@@ -1250,12 +1409,22 @@ class SurfGuardApp:
                 self.stop_event.wait(CHECK_INTERVAL_SECONDS)
 
     def _periodic_refresh_loop(self) -> None:
-        """Placeholder — no background probing while VPN may be active.
+        """Periodically re-verify every location's endpoint in the background.
 
-        Use 'Rescan All' (which disconnects VPN first) for a full re-scan."""
-        # Probing while a global VPN is active causes double-encapsulation
-        # failures, so this loop is intentionally idle.
-        self.stop_event.wait()
+        Uses isolated probe interfaces, so it is safe even while a VPN is active.
+        It only updates stored state — it never reconnects or disrupts the
+        active tunnel.
+        """
+        # First refresh runs after one full interval so it never competes with
+        # the startup scan.
+        self.stop_event.wait(PERIODIC_REFRESH_SECONDS)
+        while not self.stop_event.is_set():
+            try:
+                with self.bulk_scan_lock:
+                    self._scan_all_locations(verify_last_good=True, fast=True, label="Refresh")
+            except Exception:  # pragma: no cover - background loop guard
+                logging.exception("Periodic refresh error")
+            self.stop_event.wait(PERIODIC_REFRESH_SECONDS)
 
     def _on_close(self) -> None:
         self.stop_event.set()

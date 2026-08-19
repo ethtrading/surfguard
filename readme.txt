@@ -13,11 +13,11 @@ Key features:
   - One-click connect/disconnect per location
   - Startup IP scan: finds the live endpoint for every location on launch
   - Health monitor: checks VPN every 60 s and auto-recovers if it drops
-  - Periodic refresh: silently tracks IP shifts every 30 min in the background
-  - Low/High IP mode: toggle between the low edge (x) or high edge (x+127) of
-    a server cluster
+  - Periodic refresh: re-verifies endpoints every 30 min in the background
+  - Skip-and-retry scanning: a stuck location is deferred and retried at the
+    end so it never blocks the other locations
   - Persistent state: remembers last known good IPs across restarts
-  - "Rescan All (x=2)": force a fresh full scan bypassing saved state
+  - "Rescan All": force a fresh full scan, disconnecting the VPN first
   - Dark themed UI sized for 8 locations
 
 
@@ -160,7 +160,8 @@ Windows:
 
 On launch, the app will:
   1. Tear down any active WireGuard interfaces / tunnels.
-  2. Scan every listed location to find a live endpoint IP.
+  2. Scan every listed location to find a live endpoint IP (stuck locations
+     are skipped and retried at the end).
   3. Display the discovered IPs in the location list.
 
 
@@ -168,7 +169,7 @@ USING THE UI
 ------------
 Left panel — LOCATIONS:
   Each row shows:
-    [LOCATION BUTTON]  [status]  [endpoint IP:port]  [L/H mode]  (L:low H:high)
+    [LOCATION BUTTON]  [status]  [endpoint IP:port]
 
   Button colors:
     Dark green   — currently connected
@@ -188,17 +189,12 @@ Right panel — SETTINGS:
                  automatically from the .conf files. Edit and click
                  "Save Subnets" only if you need to override them.
 
-  IP mode:
-    Low (x)      Connect to the low edge of the server cluster (default).
-    High (x+127) Connect to the high edge of the cluster.
-                 Switching mode updates current_x for all locations immediately.
-
   Action buttons:
     Save Subnets    — apply edits made to the subnet fields.
     Reload Confs    — re-read all .conf files from disk without restarting.
     Scan Active IP  — force an immediate re-scan of the connected location.
-    Rescan All (x=2)— force a full re-scan of every location starting from
-                      x=2, ignoring any saved state.
+    Rescan All      — disconnect the VPN, then force a full re-scan of every
+                      location (find the lowest-latency working endpoint).
 
 Status bar (bottom):
   Shows the current operation — "VPN healthy", scan progress, errors, etc.
@@ -206,39 +202,40 @@ Status bar (bottom):
 
 HOW THE IP SCAN WORKS
 ----------------------
-WireGuard servers in a cluster share a /25 subnet block. The server IP shifts
-over time. SurfGuard finds the current live IP automatically:
+WireGuard servers in a cluster share a subnet block and the live endpoint IP
+shifts over time. SurfGuard finds the current live IP automatically:
 
-  1. Coarse scan — pings every 5th address (x=2,7,12,...,127) until one
-     responds.
-  2. Fine walk — steps +1 from that address to find the cluster's low edge
-     (where x responds but x+1 does not after 3 confirmation pings).
-  3. Verification — pings low_x + 127 to confirm the high edge also responds.
-     If it doesn't, the coarse scan resumes further along.
-  4. Wrap-around — if no cluster is found between current_x and 127, the scan
-     wraps back to x=2 and covers the remainder.
-  5. x=128 check — if the fine walk reaches 127 and .128 also responds, the
-     cluster straddles the 127 boundary. SurfGuard flags this and restarts the
-     coarse scan from x=2 to find the true low edge.
+  1. Multiping — batch-pings every address in the subnet (x=2..255) with
+     icmplib and ranks the responding hosts by round-trip time.
+  2. WG handshake probe — each responding candidate is verified by bringing
+     up an isolated WireGuard probe interface and waiting for a real handshake
+     (up to HANDSHAKE_PROBE_WAIT_SECONDS). Only addresses that complete a
+     handshake are considered working.
+  3. Selection — the lowest-RTT working endpoint is chosen. "Rescan All"
+     mode collects up to 5 working endpoints to rank by latency; the startup
+     and periodic-refresh scans stop at the first working endpoint.
 
-All ping decisions use multiple confirmation attempts to avoid acting on
-transient packet loss.
+Each location is scanned within a fixed per-pass budget
+(SCAN_LOCATION_BUDGET_SECONDS). If a location has not resolved within that
+budget it is skipped, the remaining locations are scanned, and the stuck one
+is retried at the end (up to SCAN_MAX_ROUNDS passes). This guarantees one slow
+or stuck location can never block the rest of the list. If a location still
+has no result after all rounds, its last-known-good endpoint is kept so it
+stays usable.
 
 
 STATE FILE (data/state.json)
 -----------------------------
 Stores per-location:
-  subnet          — a.b.c prefix
-  current_x       — last used x octet
-  low_x           — discovered low edge of the cluster
-  high_x          — discovered high edge (low_x + 127)
-  last_known_good_x — last x that resulted in a successful connection
-  last_scan_at    — Unix timestamp of last scan
-  endpoint_port   — UDP port from the .conf file
+  subnet            — a.b.c prefix
+  current_x         — current endpoint octet
+  last_known_good_x — last x that completed a successful handshake
+  last_scan_at      — Unix timestamp of last scan
+  last_connect_ok   — Unix timestamp of last successful connection
+  endpoint_port     — UDP port from the .conf file
 
 Top-level keys:
-  active_location — last connected location name
-  use_high_ip     — IP mode toggle (true = High/x+127)
+  active_location   — last connected location name
 
 Delete or edit this file to reset all scan results.
 
@@ -247,20 +244,25 @@ HEALTH MONITOR
 --------------
 Every 60 seconds (CHECK_INTERVAL_SECONDS), when a VPN is active, SurfGuard:
   1. Checks whether the WireGuard interface exists.
-  2. Pings 1.1.1.1 three times with 2 s gaps. If any ping succeeds, the VPN
+  2. Pings 1.1.1.1 three times with 1 s gaps. If any ping succeeds, the VPN
      is considered healthy.
-  3. If all three pings fail, SurfGuard runs a quick +1 walk from the current
-     low_x to find the next live IP, then reconnects if the IP has changed.
+  3. If all three pings fail, SurfGuard runs a quick +16 walk from the current
+     endpoint to find the next live IP, then reconnects if the IP has changed.
+     The recovery is time-bounded (QUICK_SCAN_BUDGET_SECONDS); if it cannot
+     find a new endpoint in time it retries on the next cycle.
 
 This avoids false reconnects caused by brief internet blips.
 
 
 CONSTANTS (top of surfguard.py)
 ---------------------------------
-  CHECK_INTERVAL_SECONDS   = 60     Health monitor interval
-  PERIODIC_REFRESH_SECONDS = 1800   Background IP refresh interval (30 min)
-  PING_TARGET              = "1.1.1.1"
-  HANDSHAKE_MAX_AGE_SECONDS= 180    (defined but not used for disconnect)
+  CHECK_INTERVAL_SECONDS       = 60    Health monitor interval
+  PERIODIC_REFRESH_SECONDS     = 1800  Background IP refresh interval (30 min)
+  PING_TARGET                  = "1.1.1.1"
+  HANDSHAKE_PROBE_WAIT_SECONDS = 8     Max wait for a WG handshake per probe
+  SCAN_LOCATION_BUDGET_SECONDS = 60    Per-location per-pass scan budget
+  SCAN_MAX_ROUNDS              = 3     Retry passes for deferred locations
+  QUICK_SCAN_BUDGET_SECONDS    = 40    Health-monitor quick-recovery budget
 
 
 WINDOWS NOTES
@@ -284,8 +286,8 @@ Non-admin mode:
   commands will fail. A warning dialog will prompt you to relaunch as admin.
 
 Ping behaviour on Windows:
-  The Windows ping command uses -n (count) and -w (milliseconds). SurfGuard
-  automatically uses the correct flags per platform — no configuration needed.
+  SurfGuard pings via the cross-platform ping3 and icmplib Python libraries,
+  so no system ping command or per-platform flags are needed.
 
 No shell launcher on Windows:
   launch_surfguard.sh and reset_wireguard.sh are Linux/macOS scripts. On
@@ -299,7 +301,7 @@ App won't start / "Missing conf directory":
 
 Buttons show "IP NOT FOUND" for all locations:
   The subnets in confs/ may be wrong. Edit them in the Subnets panel and click
-  "Save Subnets", then "Rescan All (x=2)".
+  "Save Subnets", then "Rescan All".
 
 Connect fails — "Root required" (Linux/macOS):
   Launch via ./launch_surfguard.sh (it escalates to sudo automatically).
