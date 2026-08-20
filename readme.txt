@@ -16,8 +16,9 @@ Key features:
   - Periodic refresh: re-verifies endpoints every 30 min in the background
   - Skip-and-retry scanning: a stuck location is deferred and retried at the
     end so it never blocks the other locations
-  - Persistent state: remembers last known good IPs across restarts
-  - "Rescan All": force a fresh full scan, disconnecting the VPN first
+  - Per-location download speed test (auto-reconnects to the fastest)
+  - Quick "Check Speed" of the current connection (no VPN changes)
+  - Persistent state: remembers last known good IPs and measured speeds
   - Dark themed UI sized for 8 locations
 
 
@@ -142,8 +143,9 @@ Linux / macOS:
       python3 surfguard.py
 
 Windows:
-  Right-click Command Prompt or PowerShell and choose "Run as administrator",
-  then:
+  Double-click surfguard.bat (it self-elevates to Administrator, activates
+  the .venv, and launches surfguard.py). Or manually, from an Administrator
+  Command Prompt / PowerShell:
 
       cd C:\path\to\surfwireguard
       .venv\Scripts\activate
@@ -152,8 +154,8 @@ Windows:
   Or create a shortcut to surfguard.py, open its Properties, click
   "Advanced...", and tick "Run as administrator".
 
-  Note: There is no .sh launcher on Windows. The app manages WireGuard
-  tunnels directly via wireguard.exe, which must be in:
+  Note: The app manages WireGuard tunnels directly via wireguard.exe, which
+  must be in:
       C:\Program Files\WireGuard\wireguard.exe
   If you installed WireGuard to a different path, edit the _WG_EXE constant
   near the top of surfguard.py.
@@ -169,7 +171,7 @@ USING THE UI
 ------------
 Left panel — LOCATIONS:
   Each row shows:
-    [LOCATION BUTTON]  [status]  [endpoint IP:port]
+    [LOCATION BUTTON]  [status]  [endpoint IP:port]  [download speed]
 
   Button colors:
     Dark green   — currently connected
@@ -192,9 +194,11 @@ Right panel — SETTINGS:
   Action buttons:
     Save Subnets    — apply edits made to the subnet fields.
     Reload Confs    — re-read all .conf files from disk without restarting.
-    Scan Active IP  — force an immediate re-scan of the connected location.
-    Rescan All      — disconnect the VPN, then force a full re-scan of every
-                      location (find the lowest-latency working endpoint).
+    Speed Test      — disconnect the VPN, connect to each location one by one
+                      to measure download speed, then reconnect to the fastest.
+    Check Speed     — measure the current connection's download speed without
+                      changing the VPN (result shown in the status bar).
+    Disconnect All  — tear down all active WireGuard interfaces.
 
 Status bar (bottom):
   Shows the current operation — "VPN healthy", scan progress, errors, etc.
@@ -211,9 +215,8 @@ shifts over time. SurfGuard finds the current live IP automatically:
      up an isolated WireGuard probe interface and waiting for a real handshake
      (up to HANDSHAKE_PROBE_WAIT_SECONDS). Only addresses that complete a
      handshake are considered working.
-  3. Selection — the lowest-RTT working endpoint is chosen. "Rescan All"
-     mode collects up to 5 working endpoints to rank by latency; the startup
-     and periodic-refresh scans stop at the first working endpoint.
+  3. Selection — candidates are probed in round-trip-time order, so the first
+     successful handshake is already the lowest-RTT working endpoint.
 
 Each location is scanned within a fixed per-pass budget
 (SCAN_LOCATION_BUDGET_SECONDS). If a location has not resolved within that
@@ -233,6 +236,7 @@ Stores per-location:
   last_scan_at      — Unix timestamp of last scan
   last_connect_ok   — Unix timestamp of last successful connection
   endpoint_port     — UDP port from the .conf file
+  download_mbps     — last measured download speed (absent/null = not measured)
 
 Top-level keys:
   active_location   — last connected location name
@@ -263,6 +267,8 @@ CONSTANTS (top of surfguard.py)
   SCAN_LOCATION_BUDGET_SECONDS = 60    Per-location per-pass scan budget
   SCAN_MAX_ROUNDS              = 3     Retry passes for deferred locations
   QUICK_SCAN_BUDGET_SECONDS    = 40    Health-monitor quick-recovery budget
+  SPEED_TEST_BYTES             = 3145728  Download payload size (3 MB, adjustable)
+  SPEED_TEST_MAX_SECONDS       = 15    Cap on a single speed measurement
 
 
 WINDOWS NOTES
@@ -289,9 +295,9 @@ Ping behaviour on Windows:
   SurfGuard pings via the cross-platform ping3 and icmplib Python libraries,
   so no system ping command or per-platform flags are needed.
 
-No shell launcher on Windows:
-  launch_surfguard.sh and reset_wireguard.sh are Linux/macOS scripts. On
-  Windows, launch surfguard.py directly from an Administrator terminal.
+Windows launcher:
+  Use surfguard.bat (self-elevating). The launch_surfguard.sh and
+  reset_wireguard.sh scripts are Linux/macOS only.
 
 
 TROUBLESHOOTING
@@ -300,8 +306,9 @@ App won't start / "Missing conf directory":
   Ensure confs/ exists in the same directory as surfguard.py.
 
 Buttons show "IP NOT FOUND" for all locations:
-  The subnets in confs/ may be wrong. Edit them in the Subnets panel and click
-  "Save Subnets", then "Rescan All".
+  The subnets in confs/ may be wrong. Edit them in the Subnets panel, click
+  "Save Subnets", then restart the app (or wait for the periodic refresh) so
+  the endpoints are re-scanned.
 
 Connect fails — "Root required" (Linux/macOS):
   Launch via ./launch_surfguard.sh (it escalates to sudo automatically).

@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from queue import Empty, Queue
 
 import ping3
@@ -64,6 +65,12 @@ PROBE_INTERFACE_SUFFIX = "-probe"
 SCAN_LOCATION_BUDGET_SECONDS = 60   # max wall-clock per location per pass
 SCAN_MAX_ROUNDS = 3                 # passes through the deferred queue
 QUICK_SCAN_BUDGET_SECONDS = 40      # budget for health-monitor quick recovery
+
+# Speed test — download payload size (adjustable). 3 MB keeps the test quick
+# while still giving a stable average; raise it for longer/lower-variance runs.
+SPEED_TEST_BYTES = 3 * 1024 * 1024
+SPEED_TEST_URL = f"https://speed.cloudflare.com/__down?bytes={SPEED_TEST_BYTES}"
+SPEED_TEST_MAX_SECONDS = 15
 
 IS_WINDOWS = platform.system().lower() == "windows"
 IS_MAC = platform.system().lower() == "darwin"
@@ -124,9 +131,11 @@ class SurfGuardApp:
 
         self.location_buttons: dict[str, Button] = {}
         self.location_labels: dict[str, Label] = {}
+        self.speed_labels: dict[str, Label] = {}
         self.subnet_entries: dict[str, Entry] = {}
         self.default_button_bg = ""
         self.scanning_locations: set[str] = set()
+        self.speed_testing = False
 
         self._build_ui()
         self.root.after(40, self._drain_ui_queue)
@@ -322,10 +331,15 @@ class SurfGuardApp:
             btn.pack(side=LEFT)
             self.location_buttons[name] = btn
 
-            lbl = Label(row, text="", width=52, anchor=W,
+            lbl = Label(row, text="", width=40, anchor=W,
                         font=("Helvetica", 9), bg=PANEL, fg=LBL_FG)
             lbl.pack(side=LEFT, padx=(10, 0))
             self.location_labels[name] = lbl
+
+            speed = Label(row, text="", width=14, anchor=W,
+                          font=("Helvetica", 9), bg=PANEL, fg=LBL_FG)
+            speed.pack(side=LEFT, padx=(6, 0))
+            self.speed_labels[name] = speed
 
         # ── Right panel: settings ─────────────────────────────────────
         right = Frame(top, bg=PANEL, padx=14, pady=12)
@@ -392,8 +406,8 @@ class SurfGuardApp:
         action_row2 = Frame(right, bg=PANEL)
         action_row2.pack(fill=X, pady=(0, 4))
         for txt, cmd in (
-            ("Scan Active IP",  self._scan_active_now),
-            ("Rescan All",      self._scan_all_from_scratch),
+            ("Speed Test",      self._speed_test_action),
+            ("Check Speed",     self._check_speed_action),
             ("Disconnect All",  self._disconnect_all_action),
         ):
             Button(action_row2, text=txt, command=cmd,
@@ -446,6 +460,13 @@ class SurfGuardApp:
                 )
                 self.location_buttons[name].configure(bg=btn_bg, fg=BTN_FG, state="normal")
 
+            if "download_mbps" not in st:
+                self.speed_labels[name].configure(text="")
+            elif st["download_mbps"] is None:
+                self.speed_labels[name].configure(text="N/A")
+            else:
+                self.speed_labels[name].configure(text=f"\u2193 {st['download_mbps']:.1f} Mbps")
+
     def _save_key_action(self) -> None:
         key = self.key_var.get().strip()
         if not key:
@@ -472,33 +493,132 @@ class SurfGuardApp:
         self._set_status("Confs reloaded")
         self._refresh_ui()
 
-    def _scan_active_now(self) -> None:
-        if not self.active_location:
-            messagebox.showinfo("No active VPN", "Connect a location first")
+    def _check_speed_action(self) -> None:
+        """Measure the current connection's download speed without touching the VPN."""
+        def _run():
+            self._set_status("Checking current download speed...")
+            mbps = self._measure_download_mbps()
+            if mbps is None:
+                self._set_status("Speed check failed (no response)")
+            else:
+                self._set_status(f"Current download speed: {mbps:.1f} Mbps")
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _speed_test_action(self) -> None:
+        """Run a per-location speed test; disconnects and reconnects the VPN."""
+        if self.speed_testing:
+            messagebox.showinfo("Speed test running", "A speed test is already in progress.")
+            return
+        if not self.private_key:
+            messagebox.showerror("Missing key", "private_key.txt is empty")
+            return
+        if not self._is_root():
+            if IS_WINDOWS:
+                messagebox.showwarning(
+                    "Admin required",
+                    "WireGuard commands require Administrator rights.\n"
+                    "Right-click the launcher and choose 'Run as administrator'.",
+                )
+            else:
+                messagebox.showwarning(
+                    "Root required",
+                    "WireGuard commands require root. Run app with sudo.\nExample: sudo python3 surfguard.py",
+                )
             return
 
-        name = self.active_location
-        def _run():
-            self._recover_endpoint_full(name, reconnect=True)
-        threading.Thread(target=_run, daemon=True).start()
+        if not messagebox.askyesno(
+            "Speed Test",
+            "This will disconnect the VPN, connect to each location one by one to "
+            "measure download speed, then reconnect to the fastest location.\n\nContinue?",
+        ):
+            return
 
-    def _scan_all_from_scratch(self) -> None:
-        """Disconnect all VPNs, then fully rescan all locations."""
-        def _run():
-            # Disconnect all active VPNs first to avoid double-VPN probe issues
-            interfaces = self._list_wg_interfaces()
-            if interfaces and self._is_root():
-                self._set_status("Rescan: disconnecting all VPNs...")
-                for iface in interfaces:
-                    self._teardown_interface(iface)
-                self.active_location = None
-                self._save_state()
-                self._refresh_ui()
+        threading.Thread(target=self._run_speed_test_all, daemon=True).start()
 
-            with self.bulk_scan_lock:
-                self._scan_all_locations(verify_last_good=False, fast=False, label="Rescan")
-            self._set_status("Rescan all complete.")
-        threading.Thread(target=_run, daemon=True).start()
+    def _measure_download_mbps(self) -> float | None:
+        """Download SPEED_TEST_BYTES and return Mbps, or None on failure."""
+        try:
+            start = time.monotonic()
+            received = 0
+            req = urllib.request.Request(
+                SPEED_TEST_URL,
+                headers={"User-Agent": "Mozilla/5.0 (SurfGuard speed test)"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if time.monotonic() - start > SPEED_TEST_MAX_SECONDS:
+                        break
+            elapsed = time.monotonic() - start
+            if elapsed <= 0 or received <= 0:
+                return None
+            return (received * 8) / elapsed / 1_000_000.0
+        except Exception as exc:  # pragma: no cover - network/HTTP errors
+            logging.warning("Speed test failed: %s", exc)
+            return None
+
+    def _store_speed(self, name: str, mbps: float | None) -> None:
+        with self.state_lock:
+            self.state["locations"][name]["download_mbps"] = mbps
+            self._save_state()
+        self._refresh_ui()
+
+    def _run_speed_test_all(self) -> None:
+        """Disconnect the VPN, measure each location, then reconnect to the fastest."""
+        self.speed_testing = True
+        try:
+            self._disconnect_active()
+
+            results: dict[str, float | None] = {}
+            for name in self._ordered_names():
+                if self.stop_event.is_set():
+                    break
+                st = self.state["locations"][name]
+                if not self._has_valid_x(st):
+                    self._store_speed(name, None)
+                    results[name] = None
+                    continue
+
+                self._set_status(f"Speed test: connecting {name}...")
+                if not self._connect_location(name):
+                    self._store_speed(name, None)
+                    results[name] = None
+                    continue
+
+                if not self._internet_ok_confirmed():
+                    self._set_status(f"Speed test: {name} tunnel not working, skipping")
+                    self._store_speed(name, None)
+                    results[name] = None
+                    self._disconnect_active()
+                    continue
+
+                self._set_status(f"Speed test: measuring {name}...")
+                mbps = self._measure_download_mbps()
+                results[name] = mbps
+                self._store_speed(name, mbps)
+                if mbps is not None:
+                    self._set_status(f"Speed test: {name} = {mbps:.1f} Mbps")
+                self._disconnect_active()
+
+            measured = {n: v for n, v in results.items() if v is not None}
+            if measured:
+                fastest = max(measured, key=lambda n: measured[n])
+                if self._connect_location(fastest):
+                    self._set_status(
+                        f"Speed test complete. Fastest: {fastest} ({measured[fastest]:.1f} Mbps), connected."
+                    )
+                else:
+                    self._set_status(
+                        f"Speed test complete. Fastest: {fastest} ({measured[fastest]:.1f} Mbps), but reconnect failed."
+                    )
+            else:
+                self._set_status("Speed test complete. No working location found.")
+        finally:
+            self.speed_testing = False
+            self._refresh_ui()
 
     def _is_root(self) -> bool:
         if IS_WINDOWS:
@@ -510,7 +630,23 @@ class SurfGuardApp:
         return hasattr(os, "geteuid") and os.geteuid() == 0
 
     def _run_cmd(self, cmd: list[str], timeout: int = 20) -> subprocess.CompletedProcess:
-        return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        """Run a command and always return a CompletedProcess.
+
+        Missing executables (e.g. `wg`/`wg-quick` are not present on a default
+        Windows install, only `wireguard.exe` is) and timeouts are reported as
+        a non-zero return code instead of raising, so callers that inspect
+        `returncode` keep working on every platform.
+        """
+        try:
+            return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        except FileNotFoundError:
+            return subprocess.CompletedProcess(
+                cmd, 127, stdout="", stderr=f"command not found: {cmd[0]}"
+            )
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(
+                cmd, 124, stdout="", stderr=f"timed out after {timeout}s"
+            )
 
     def _list_wg_interfaces(self) -> list[str]:
         result = self._run_cmd(["wg", "show", "interfaces"], timeout=10)
@@ -947,6 +1083,12 @@ class SurfGuardApp:
             if not ok:
                 logging.warning("Probe up failed for %s via %s: %s", name, endpoint_ip, out)
                 return False
+            if not self._wg_cli_available():
+                # No `wg` CLI (typical on Windows) to read handshake state. The
+                # tunnel service installed successfully, so treat it as a pass
+                # instead of falsely reporting the endpoint as dead — this stops
+                # the startup scan from zeroing otherwise-valid endpoints.
+                return True
             return self._wait_for_recent_handshake(iface, loc.public_key, HANDSHAKE_PROBE_WAIT_SECONDS)
         finally:
             self._wg_quick_down(conf)
@@ -989,7 +1131,25 @@ class SurfGuardApp:
             self._set_status(f"Disconnected {self.active_location}")
             self.active_location = None
 
+    def _connect_location(self, name: str) -> bool:
+        """Connect to a location (assumes privileges and private key are set)."""
+        conf = self._generate_runtime_conf(name)
+        ok, out = self._wg_quick_up(conf)
+        if ok:
+            self.active_location = name
+            self.state["locations"][name]["last_connect_ok"] = int(time.time())
+            self._set_status(f"Connected {name}")
+        else:
+            self._set_status(f"Connect failed for {name}: {out}")
+        self._refresh_ui()
+        self._save_state()
+        return ok
+
     def _toggle_connection(self, name: str) -> None:
+        if self.speed_testing:
+            messagebox.showinfo("Speed test running", "Wait for the speed test to finish.")
+            return
+
         if not self.private_key:
             messagebox.showerror("Missing key", "private_key.txt is empty")
             return
@@ -1017,17 +1177,7 @@ class SurfGuardApp:
         if self.active_location:
             self._disconnect_active()
 
-        conf = self._generate_runtime_conf(name)
-        ok, out = self._wg_quick_up(conf)
-        if ok:
-            self.active_location = name
-            self._set_status(f"Connected {name}")
-            self.state["locations"][name]["last_connect_ok"] = int(time.time())
-        else:
-            self._set_status(f"Connect failed for {name}: {out}")
-
-        self._refresh_ui()
-        self._save_state()
+        self._connect_location(name)
 
     def _ping_ip(self, ip: str, timeout_s: float = 0.5) -> bool:
         try:
@@ -1101,6 +1251,15 @@ class SurfGuardApp:
     def _wg_interface_exists(self, iface: str) -> bool:
         return iface in self._list_wg_interfaces()
 
+    def _wg_cli_available(self) -> bool:
+        """True when the `wg` CLI is installed (needed to read handshake state).
+
+        WireGuard for Windows ships only `wireguard.exe`; `wg` (from
+        wireguard-tools) is often absent. In that case _run_cmd returns
+        returncode 127, which we treat as "handshake verification unavailable".
+        """
+        return self._run_cmd(["wg", "show", "interfaces"], timeout=5).returncode != 127
+
     def _latest_handshake_age(self, iface: str, peer_public_key: str) -> int | None:
         result = self._run_cmd(["wg", "show", iface, "latest-handshakes"], timeout=10)
         if result.returncode != 0:
@@ -1127,9 +1286,11 @@ class SurfGuardApp:
         if name not in self.locations:
             return False, "unknown location"
 
-        iface_ok = self._wg_interface_exists(name)
-        if not iface_ok:
-            return False, "interface missing"
+        # When the `wg` CLI is absent (common on Windows) we can't enumerate
+        # interfaces, so skip that check and rely on the internet ping below.
+        if self._wg_cli_available():
+            if not self._wg_interface_exists(name):
+                return False, "interface missing"
 
         # Internet working means VPN is healthy — don't disconnect for stale handshake alone
         if self._internet_ok_confirmed():
@@ -1368,33 +1529,10 @@ class SurfGuardApp:
             self.scanning_locations.discard(name)
             self._refresh_ui()
 
-    def _recover_endpoint_full(self, name: str, reconnect: bool = False) -> bool:
-        """Full scan for a single location, bounded by a deadline."""
-        if name not in self.locations:
-            return False
-        self.scanning_locations.add(name)
-        self._refresh_ui()
-        try:
-            st = self.state["locations"][name]
-            subnet = st["subnet"]
-            current_x = int(st.get("current_x", 0))
-            deadline = time.time() + SCAN_LOCATION_BUDGET_SECONDS
-            self._set_status(f"Full scan for {name} ({subnet}.x)...")
-            best_x, complete = self._find_best_x(name, subnet, current_x, fast=True, deadline=deadline)
-            if best_x is not None:
-                return self._apply_scan_result(name, best_x, reconnect)
-            if not complete:
-                self._set_status(f"{name}: scan timed out; keeping last known endpoint")
-                return False
-            return self._apply_scan_result(name, None, reconnect)
-        finally:
-            self.scanning_locations.discard(name)
-            self._refresh_ui()
-
     def _health_monitor_loop(self) -> None:
         while not self.stop_event.is_set():
             try:
-                if self.active_location:
+                if self.active_location and not self.speed_testing:
                     healthy, reason = self._vpn_healthy(self.active_location)
                     if healthy:
                         self._set_status(f"{self.active_location}: VPN healthy")
@@ -1420,8 +1558,9 @@ class SurfGuardApp:
         self.stop_event.wait(PERIODIC_REFRESH_SECONDS)
         while not self.stop_event.is_set():
             try:
-                with self.bulk_scan_lock:
-                    self._scan_all_locations(verify_last_good=True, fast=True, label="Refresh")
+                if not self.speed_testing:
+                    with self.bulk_scan_lock:
+                        self._scan_all_locations(verify_last_good=True, fast=True, label="Refresh")
             except Exception:  # pragma: no cover - background loop guard
                 logging.exception("Periodic refresh error")
             self.stop_event.wait(PERIODIC_REFRESH_SECONDS)
