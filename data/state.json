@@ -84,10 +84,10 @@
     },
     "tw-tai": {
       "subnet": "82.21.118",
-      "current_x": 122,
-      "last_known_good_x": 122,
+      "current_x": 124,
+      "last_known_good_x": 124,
       "endpoint_port": 51820,
-      "last_scan_at": 1787756421,
+      "last_scan_at": 1787759797,
       "last_connect_ok": 1787754961,
       "low_x": 0,
       "high_x": 0,
@@ -134,6 +134,6 @@
       "conf_subnet": "89.117.40"
     }
   },
-  "active_location": "jp-tok",
+  "active_location": null,
   "use_high_ip": false
 }

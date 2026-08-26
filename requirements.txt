@@ -11,4 +11,4 @@ icmplib>=3.0
 #   sudo apt install python3-tk                  # tkinter GUI
 #
 # Optional — only needed to build a standalone binary:
-pyinstaller>=6.0
+# pyinstaller>=6.0
