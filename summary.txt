@@ -1,0 +1,948 @@
+================================================================================
+  SurfGuard — Complete Project Review & Technical Workflow Specification
+================================================================================
+
+This document is a full technical reconstruction guide for the SurfGuard
+project. It describes what the project does, how every piece works, the exact
+data structures and algorithms used, and the sequence of operations from launch
+through background monitoring. It is written so that another programmer could
+rebuild the application from scratch (or maintain it) without reading the source.
+
+================================================================================
+  1. WHAT THE PROJECT IS
+================================================================================
+
+SurfGuard is a cross-platform (Linux, macOS, Windows) desktop GUI application,
+written in Python with the standard-library Tkinter toolkit, that manages
+WireGuard VPN tunnels.
+
+The core problem it solves:
+
+  - A WireGuard VPN provider runs many servers. Servers in the same geographic
+    "location" share a /24 IP subnet (e.g. 84.46.145.x for Tokyo).
+  - The exact IP ("endpoint") that is live and accepting handshakes shifts over
+    time — the provider rotates which host in the subnet is currently up.
+  - A static .conf file therefore stops working when the endpoint IP it pins
+    becomes dead.
+
+SurfGuard automatically:
+
+  1. Discovers the live endpoint IP for every location by scanning the whole
+     /24 subnet (ping sweep + real WireGuard handshake verification).
+  2. Connects/disconnects the VPN with one click per location.
+  3. Monitors VPN health every 60 seconds and auto-recovers (re-scans and
+     reconnects) if the tunnel drops.
+  4. Periodically re-verifies all endpoints in the background (every 30 min).
+  5. Runs per-location download speed tests and reconnects to the fastest.
+  6. Persists last-known-good endpoints and measured speeds to disk.
+
+================================================================================
+  2. TECH STACK & DEPENDENCIES
+================================================================================
+
+Language / runtime:
+  - Python 3.10+  (uses `from __future__ import annotations`, modern typing)
+  - tkinter — bundled GUI toolkit (no pip install on Windows/macOS; on Linux:
+        sudo apt install python3-tk)
+
+Python packages (requirements.txt):
+  - ping3 >= 4.0        — single-host ICMP ping (health checks, edge confirm)
+  - icmplib >= 3.0      — `multiping` batch ping sweep with RTT (the scan's
+                          step-1 sweep). Import is wrapped in try/except so the
+                          app still runs (with reduced scanning) if missing.
+  - pyinstaller >= 6.0  — OPTIONAL, only for building a standalone binary.
+
+System dependencies (installed via OS package manager, NOT pip):
+  - Linux:     wireguard, wireguard-tools (provides `wg`, `wg-quick`)
+  - macOS:     wireguard-tools (brew install wireguard-tools)
+  - Windows:   "WireGuard for Windows" — installs wireguard.exe at
+               C:\Program Files\WireGuard\wireguard.exe
+
+The application's runtime code uses ONLY the Python standard library plus the
+two ping packages above.
+
+================================================================================
+  3. DIRECTORY / FILE LAYOUT
+================================================================================
+
+  surfguard/
+  ├── surfguard.py          MAIN APPLICATION (single file, ~1585 lines)
+  ├── launch_surfguard.sh   Linux/macOS launcher (sudo + venv + reset + exec)
+  ├── reset_wireguard.sh    Tears down ALL active WG interfaces on startup
+  ├── surfguard.bat         Windows launcher (self-elevates to Administrator)
+  ├── requirements.txt      Python dependencies
+  ├── Makefile              run / build-linux / clean targets
+  ├── surfguard.spec        PyInstaller build spec (onefile, console=True)
+  ├── readme.txt            User-facing README
+  ├── download_speed_test.py  Standalone stdlib-only speed test utility
+  ├── ips.txt               Scratch: full 84.46.145.1-255 list (Tokyo subnet)
+  ├── alive.txt             Scratch: observed-alive subset of 84.46.145.x
+  ├── confs/                WireGuard .conf files + private key
+  │   ├── private_key.txt   YOUR private key (one line, no spaces)
+  │   ├── jp-tok.conf, hk-hkg.conf, sg-sng.conf, tw-tai.conf,
+  │   ├── de-ber.conf, ca-tor.conf, us-lax.conf, uk-man.conf,
+  │   ├── th-bkk.conf, us-hou.conf        (10 .conf files total)
+  ├── data/                 Runtime data (auto-created)
+  │   ├── state.json        Persisted scan results + settings
+  │   └── surfguard.log     Session log (truncated on each startup)
+  ├── generated/            Runtime-generated .conf files (auto-created)
+  │   ├── <location>.conf       Generated real tunnel configs
+  │   └── <location>-probe.wg.conf / -probe.conf   Probe configs
+  ├── dist/surfguard        Built standalone binary (PyInstaller output)
+  ├── __pycache__/          Compiled bytecode (ignored)
+  └── .venv/                Virtual environment (ignored)
+
+  .gitignore: .venv/, __pycache__/, *.pyc, logs/, *.log, generated/
+
+IMPORTANT: Only 8 of the 10 .conf files are actually SHOWN in the UI. The
+"visible" set is controlled by the LOCATION_ORDER list in surfguard.py. The two
+files th-bkk.conf and us-hou.conf are parsed/loaded but excluded from the UI
+because they are not in LOCATION_ORDER.
+
+================================================================================
+  4. GLOBAL CONSTANTS (top of surfguard.py)
+================================================================================
+
+  APP_DIR / CONFS_DIR / GEN_DIR / DATA_DIR / STATE_FILE / PRIVATE_KEY_FILE / LOG_FILE
+      Paths resolved relative to the script (or the executable, when frozen by
+      PyInstaller — see section 5 "Path resolution").
+
+  CHECK_INTERVAL_SECONDS       = 60      Health monitor loop interval
+  PERIODIC_REFRESH_SECONDS     = 1800    Background refresh interval (30 min)
+  PING_TARGET                  = "1.1.1.1"   Internet reachability probe target
+  HANDSHAKE_MAX_AGE_SECONDS    = 180     Max age (s) of a "recent" handshake
+  HANDSHAKE_PROBE_WAIT_SECONDS = 8       Max seconds to wait for a handshake per probe
+  PROBE_INTERFACE_SUFFIX       = "-probe"   Suffix for isolated probe interfaces
+
+  SCAN_LOCATION_BUDGET_SECONDS = 60      Max wall-clock per location per scan pass
+  SCAN_MAX_ROUNDS              = 3       Passes through the deferred queue
+  QUICK_SCAN_BUDGET_SECONDS    = 40      Health-monitor quick-recovery budget
+
+  SPEED_TEST_BYTES             = 3 * 1024 * 1024   (3 MB download payload)
+  SPEED_TEST_URL               = https://speed.cloudflare.com/__down?bytes=<N>
+  SPEED_TEST_MAX_SECONDS       = 15      Cap on a single speed measurement
+
+  IS_WINDOWS / IS_MAC / IS_LINUX   Booleans from platform.system()
+  _WG_EXE    = <ProgramFiles>\WireGuard\wireguard.exe  (Windows only)
+
+  LOCATION_ORDER = [
+      "jp-tok", "hk-hkg", "sg-sng", "tw-tai",
+      "de-ber", "ca-tor", "us-lax", "uk-man",
+  ]
+      This is the authoritative display order and the visible-location filter.
+      (Note: readme.txt shows a slightly different order — the code above wins.)
+
+================================================================================
+  5. PATH RESOLUTION & FROZEN-BINARY SUPPORT
+================================================================================
+
+  `_resolve_app_dir()`:
+    - If running as a PyInstaller onefile binary (`sys.frozen` is True):
+        base = directory containing the executable;
+        if "confs" exists there, use it; otherwise try the parent directory.
+    - Otherwise (normal `python surfguard.py`):
+        base = directory containing surfguard.py.
+
+  All runtime paths derive from APP_DIR:
+    CONFS_DIR  = APP_DIR/confs
+    GEN_DIR    = APP_DIR/generated
+    DATA_DIR   = APP_DIR/data
+    STATE_FILE = DATA_DIR/state.json
+    PRIVATE_KEY_FILE = CONFS_DIR/private_key.txt
+    LOG_FILE   = DATA_DIR/surfguard.log
+
+  This is why the app must be run from a directory that contains `confs/`.
+
+================================================================================
+  6. DATA STRUCTURES
+================================================================================
+
+6.1 LocationConfig (dataclass)
+-------------------------------
+Parsed from each .conf file by `_parse_conf()`.
+
+  name           : conf stem (e.g. "jp-tok")
+  conf_path      : Path to the .conf
+  address        : [Interface] Address  (e.g. "10.14.0.2/16")
+  dns            : [Interface] DNS       (e.g. "162.252.172.57, 149.154.159.92")
+  public_key     : [Peer] PublicKey      (base64 server public key)
+  allowed_ips    : [Peer] AllowedIPs     (default "0.0.0.0/0")
+  endpoint_ip    : IP part of [Peer] Endpoint (before the last colon)
+  endpoint_port  : port part of [Peer] Endpoint (after the last colon)
+
+Parsing notes:
+  - Lines without "=" are skipped; `k, v = line.split("=", 1)`.
+  - Endpoint must contain ":"; split with `rsplit(":", 1)` so IPv6 "host:port"
+    still parses (last colon = port).
+
+6.2 state.json (persisted)
+--------------------------
+Top-level keys:
+  locations : { <name>: { ...per-location... } }
+  active_location : <name | null>   (last connected location)
+
+Per-location keys written/read by the current code:
+  subnet            : "a.b.c" first-three-octets prefix for scanning
+  current_x         : current endpoint octet (0 = none found)
+  last_known_good_x : last octet that completed a real handshake
+  endpoint_port     : UDP port from the .conf
+  last_scan_at      : Unix timestamp of last successful scan
+  last_connect_ok   : Unix timestamp of last successful connect
+  download_mbps     : last measured speed (absent/null = not measured)
+
+Legacy keys still present in the shipped state.json but NOT used by current code
+(harmless leftovers from an earlier "low/high IP" strategy):
+  low_x, high_x, working_endpoints, use_high_ip
+
+State is loaded at startup with `_load_state()` (defaults to
+{"locations": {}, "active_location": None}) and written atomically-ish via
+`_save_state()` under `state_lock` (RLock).
+
+6.3 In-memory app state (SurfGuardApp.__init__)
+-----------------------------------------------
+  state              : the state.json dict
+  active_location    : str | None   (currently connected location name)
+  private_key        : str          (loaded from private_key.txt)
+  locations          : dict[str, LocationConfig]
+  scanning_locations : set[str]     (locations currently being scanned)
+  speed_testing      : bool         (speed-test-in-progress flag)
+  stop_event         : threading.Event   (set on window close)
+  state_lock         : threading.RLock   (guards state.json mutations)
+  bulk_scan_lock     : threading.Lock    (serializes full-list scans)
+  refresh_lock       : threading.Lock    (coalesces UI refresh requests)
+  ui_queue           : queue.Queue       (thread -> Tk main thread mailbox)
+  location_buttons/labels/speed_labels/subnet_entries : Tk widget dicts
+
+================================================================================
+  7. CONCURRENCY MODEL
+================================================================================
+
+  Threads:
+    - Tk MAIN thread   — owns all widgets; runs the event loop via root.mainloop()
+    - startup scan thread   (daemon) — runs the launch-time scan
+    - health_thread         (daemon) — 60 s health monitor loop
+    - refresh_thread        (daemon) — 30 min periodic refresh loop
+    - speed-test thread     (daemon, spawned per action)
+
+  Cross-thread UI updates:
+    - Background threads NEVER touch widgets directly.
+    - `_post_ui(fn, *args)` pushes (fn, args) onto `ui_queue`.
+    - `_drain_ui_queue()` runs on the main thread (rescheduled every 40 ms with
+      root.after) and executes queued callables.
+    - `_refresh_ui()` is special: if called off-main-thread it routes through
+      `_schedule_refresh()`, which coalesces concurrent requests into ONE queued
+      update (refresh_pending flag under refresh_lock).
+
+  Locks / events:
+    - state_lock   (RLock): all reads/writes of self.state + _save_state
+    - bulk_scan_lock (Lock): ensures startup scan and periodic refresh never
+      overlap (periodic refresh blocks on it; startup scan holds it for its
+      whole run).
+    - stop_event   (Event): set by _on_close; checked inside all long loops to
+      abort promptly on shutdown.
+
+  Status reporting:
+    - `_set_status(text)` logs via logging and updates the status bar StringVar;
+      safe to call from any thread (routes via _post_ui when off-main-thread).
+
+================================================================================
+  8. COMPLETE WORKFLOW — STEP BY STEP
+================================================================================
+
+-------------------------------------------------------------------------------
+8.1  LAUNCH (Linux/macOS) — launch_surfguard.sh
+-------------------------------------------------------------------------------
+  1. Resolve the physical script directory in a symlink-safe way (loop on
+     `readlink` while the file is a symlink).
+  2. Define paths: .venv/bin/activate, surfguard.py, reset_wireguard.sh.
+  3. Validate venv activate script and surfguard.py exist (exit 1 otherwise).
+  4. If not root (EUID != 0), re-exec itself under:
+         sudo --preserve-env=HOME,PATH <self> "$@"
+     (preserves HOME and PATH across sudo).
+  5. `source` the venv activate script.
+  6. Run reset_wireguard.sh (tear down stale WG interfaces) if present.
+  7. Launch the app: `python3 "$APP" "$@" &` then `disown` (backgrounds it so
+     the terminal can close).
+
+-------------------------------------------------------------------------------
+8.1b  LAUNCH (Windows) — surfguard.bat
+-------------------------------------------------------------------------------
+  1. cd to the script's own directory (%SCRIPT_DIR%).
+  2. Test for admin rights via `fltmc`; if not admin, relaunch itself elevated
+     with PowerShell Start-Process -Verb RunAs, then exit.
+  3. Pick interpreter: .venv\Scripts\python.exe if present, else `python`.
+  4. Run `python surfguard.py`.
+  5. On non-zero exit, print the error and `pause` so the window stays open.
+
+-------------------------------------------------------------------------------
+8.2  RESET (startup teardown) — reset_wireguard.sh
+-------------------------------------------------------------------------------
+  Runs before the app on Linux/macOS (and is mirrored inside the app by
+  `_startup_sync_vpn_state`). Purpose: guarantee a clean "disconnected" start.
+  1. Self-elevate to root if needed.
+  2. Enumerate active interfaces: `wg show interfaces`.
+  3. For each interface:
+       - try `wg-quick down generated/<iface>.conf` (if that file exists)
+       - else try `wg-quick down <iface>`
+       - else (Linux only) `ip link delete dev <iface>`
+  4. Print remaining interfaces.
+
+-------------------------------------------------------------------------------
+8.3  APPLICATION STARTUP — main() -> SurfGuardApp.__init__
+-------------------------------------------------------------------------------
+  1. main(): if CONFS_DIR does not exist, exit with "Missing conf directory".
+  2. Create `Tk()` root; instantiate SurfGuardApp(root); call app._refresh_ui();
+     enter root.mainloop().
+
+  SurfGuardApp.__init__ sequence (exact order matters):
+    a. Set window title "SurfGuard", geometry 1020x406, non-resizable,
+       background #1e1e2e.
+    b. mkdir GEN_DIR and DATA_DIR (parents=True, exist_ok=True).
+    c. _setup_logging(): basicConfig to LOG_FILE, filemode="w" (truncate),
+       level INFO, format "%(asctime)s [%(levelname)s] %(message)s".
+    d. _load_state().
+    e. Set active_location=None; load private key; startup_notice="".
+    f. Create stop_event, state_lock (RLock), bulk_scan_lock, ui_queue,
+       refresh_lock, refresh_pending=False.
+    g. _load_locations(): parse every confs/*.conf into LocationConfig, ensure
+       per-location state defaults exist, then _save_state().
+    h. Create StringVars status_var ("Ready") and key_var (private key).
+    i. Init widget dicts, scanning_locations=set(), speed_testing=False.
+    j. _build_ui().
+    k. root.after(40, _drain_ui_queue)  — start UI mailbox pump.
+    l. _startup_sync_vpn_state()  — tear down any active WG interfaces
+       (mirrors reset_wireguard.sh; see below).
+    m. Mark every ordered location as scanning; _refresh_ui().
+    n. Start THREE background threads:
+         - startup scan thread -> _startup_scan_all
+         - health_thread       -> _health_monitor_loop
+         - refresh_thread      -> _periodic_refresh_loop
+    o. Register WM_DELETE_WINDOW -> _on_close.
+    p. Set status: startup_notice (if any) else "Running. No connection yet."
+
+  _startup_sync_vpn_state():
+    - List interfaces via `wg show interfaces`.
+    - If none: active_location=None; done.
+    - If not root: keep active_location=None; record a warning startup_notice
+      (admin/root required to auto-disconnect); done.
+    - If root: _teardown_interface() each; if any fail, startup_notice notes
+      them; _save_state().
+
+-------------------------------------------------------------------------------
+8.4  STARTUP SCAN — _startup_scan_all()
+-------------------------------------------------------------------------------
+  1. status "Startup: verifying endpoints..."
+  2. Acquire bulk_scan_lock (so refresh can't overlap).
+  3. _scan_all_locations(verify_last_good=True, fast=True, label="Startup").
+  4. status "Startup scan complete."
+
+  See section 10 for the full scan algorithm.
+
+-------------------------------------------------------------------------------
+8.5  UI LAYOUT — _build_ui()
+-------------------------------------------------------------------------------
+  Color palette:
+    BG #1e1e2e, PANEL #2a2a3e, ACCENT #7c3aed, BTN_FG #ffffff,
+    BTN_BG #3b3b52, LBL_FG #cdd6f4, HDR_FG #cba6f7, ENTRY_BG #313244,
+    ENTRY_FG #cdd6f4, SEP_BG #45475a, STATUS_BG #181825.
+  Status bar text color #a6e3a1.
+
+  LEFT panel (LOCATIONS): one row per ordered location:
+    [ location button (width 14, uppercase name) ]
+    [ status/endpoint label (width 40) ]
+    [ speed label (width 14) ]
+    Button command -> self._toggle_connection(name).
+
+  RIGHT panel (SETTINGS):
+    - "Private key" Entry (show="*") + Save button -> _save_key_action.
+    - Separator.
+    - "Endpoint subnets (a.b.c)" — a 2-column grid of per-location Entry
+      fields pre-filled from state, stored in subnet_entries.
+    - Separator.
+    - Action row 1: "Save Subnets" (_save_subnets_action),
+                    "Reload Confs" (_reload_confs_action).
+    - Action row 2: "Speed Test" (_speed_test_action),
+                    "Check Speed" (_check_speed_action),
+                    "Disconnect All" (_disconnect_all_action).
+  Bottom: status bar Label bound to status_var.
+
+  Button color semantics (set in _refresh_ui):
+    #1e6b3c dark green   = connected
+    #3b3b52 grey         = disconnected, valid IP found
+    #5a2a2a dark red     = IP not found (button disabled)
+    #4a4a60 muted        = scanning (button disabled)
+  Status text: "● CONNECTED" or "○ disconnected" + " subnet.current_x:port".
+  Speed label: "" (never measured) | "N/A" (measured None) | "↓ X.X Mbps".
+
+-------------------------------------------------------------------------------
+8.6  UI REFRESH — _refresh_ui()
+-------------------------------------------------------------------------------
+  - If not on main thread, route via _schedule_refresh() and return.
+  - Clear refresh_pending.
+  - For each ordered location:
+      * scanning           -> "SCANNING... subnet.?" , grey, disabled
+      * not _has_valid_x   -> "IP NOT FOUND subnet.?" , red, disabled
+      * else               -> "● CONNECTED" (green) or "○ disconnected" (grey),
+                              endpoint = subnet.current_x:port
+  - _has_valid_x(st): current_x > 1.
+
+-------------------------------------------------------------------------------
+8.7  CONNECT / DISCONNECT LIFECYCLE
+-------------------------------------------------------------------------------
+  _toggle_connection(name):
+    1. If speed_testing: messagebox "Wait for the speed test to finish."
+    2. If no private key: messagebox error "private_key.txt is empty".
+    3. If not root/admin: platform-specific warning ("Run with sudo" /
+       "Run as administrator"); return.
+    4. If active_location == name: disconnect and return.
+    5. If some other location is active: _disconnect_active() first.
+    6. _connect_location(name).
+
+  _connect_location(name):
+    1. _generate_runtime_conf(name) -> generated/<name>.conf
+    2. _wg_quick_up(conf)
+    3. On success: active_location=name; set last_connect_ok timestamp;
+       status "Connected <name>".
+    4. On failure: status "Connect failed for <name>: <stderr>".
+    5. _refresh_ui() + _save_state(); return bool.
+
+  _disconnect_active():
+    - If no active_location, return.
+    - _teardown_interface(active_location); on success set active_location=None
+      and status "Disconnected <name>"; on failure status with error detail.
+
+  _generate_runtime_conf(name, interface_name=None, override_endpoint_ip=None,
+                         override_allowed_ips=None):
+    - Builds a WireGuard config string:
+        [Interface]
+        Address = <loc.address>
+        PrivateKey = <self.private_key>          <-- injected from private_key.txt
+        DNS = <loc.dns>
+        [Peer]
+        PublicKey = <loc.public_key>
+        AllowedIPs = <allowed_ips or loc.allowed_ips>
+        Endpoint = <endpoint_ip>:<port>           <-- endpoint_ip = subnet.current_x
+                                                       (or override)
+    - endpoint_ip default = f"{subnet}.{int(current_x)}".
+    - Writes to GEN_DIR/<iface>.conf; chmod 600 unless Windows.
+    - NOTE: the .conf files' PrivateKey value is IGNORED; the key always comes
+      from private_key.txt at runtime.
+
+  _teardown_interface(iface):
+    - Windows: wireguard.exe /uninstalltunnelservice <iface>.
+    - Else, tries in order:
+        1. wg-quick down generated/<iface>.conf   (if file exists)
+        2. wg-quick down <iface>
+        3. (Linux) ip link delete dev <iface>
+    - Returns (ok: bool, detail: str).
+
+  _wg_quick_up(conf):   wg-quick up <conf>  (Windows: wireguard.exe
+                        /installtunnelservice <conf>)
+  _wg_quick_down(conf): wg-quick down <conf>  (Windows: wireguard.exe
+                        /uninstalltunnelservice <conf.stem>)
+
+  _run_cmd(cmd, timeout=20):
+    - subprocess.run(capture_output, text). NEVER raises for missing exe or
+      timeout — returns CompletedProcess with rc 127 ("command not found") or
+      rc 124 ("timed out") so callers can just inspect returncode cross-platform.
+
+  _is_root():
+    - Windows: ctypes.windll.shell32.IsUserAnAdmin() != 0.
+    - Else: hasattr(os,"geteuid") and os.geteuid()==0.
+
+  _list_wg_interfaces(): parse output of `wg show interfaces`.
+
+================================================================================
+  9. THE IP-SCAN / ENDPOINT-DISCOVERY ALGORITHM  (CORE)
+================================================================================
+
+This is the heart of the application. The goal: for a location with subnet
+"a.b.c", find which host a.b.c.x (x = 2..255) is currently a working WireGuard
+endpoint, preferring the lowest round-trip-time one.
+
+-------------------------------------------------------------------------------
+9.1  _scan_all_locations(verify_last_good, fast, label)
+-------------------------------------------------------------------------------
+  Deferred-queue scheduler that guarantees no single slow location blocks the
+  rest:
+
+  1. Add every ordered location to scanning_locations; _refresh_ui().
+  2. pending = list(names); rounds = 0.
+  3. Loop while pending and not stop_event:
+       rounds += 1; deferred = [].
+       For each name in pending:
+         deadline = now + SCAN_LOCATION_BUDGET_SECONDS (60 s).
+         done = _scan_one_location(name, verify_last_good=(verify_last_good and
+                 rounds==1), fast=fast, deadline=deadline, label=label).
+         If not done -> deferred.append(name).
+       If stop_event: break.
+       pending = deferred.
+       If not pending or rounds >= SCAN_MAX_ROUNDS (3): break.
+       status "<label>: N location(s) deferred, retrying...".
+  4. If not stopped: for each leftover name in pending -> _finalize_unresolved.
+  5. _refresh_ui().
+
+-------------------------------------------------------------------------------
+9.2  _scan_one_location(name, ...)
+-------------------------------------------------------------------------------
+  1. (Optional) CHEAP RE-VERIFY of last-known-good:
+       last_good = last_known_good_x; if 2 <= last_good <= 255:
+         endpoint_ip = subnet.last_good
+         if _probe_endpoint_with_test_tunnel(name, endpoint_ip) succeeds:
+             set current_x = last_good; save; mark not scanning; return True.
+         else log "last-known-good failed, running scan".
+  2. FULL/BOUNDED SUBNET SCAN:
+       best_x, complete = _find_best_x(name, subnet, current_x, fast, deadline).
+       - best_x found   -> _apply_scan_result(name, best_x, reconnect=False);
+                           return True.
+       - complete==True (exhausted all candidates, none found) ->
+                           _apply_scan_result(name, None, ...); return True.
+       - complete==False (budget cut short) -> return False (defer to next round).
+
+-------------------------------------------------------------------------------
+9.3  _find_best_x(name, subnet, current_x, fast, deadline) -> (best_x, complete)
+-------------------------------------------------------------------------------
+  MAX_WORKING = 5.
+
+  Step 1 — PING SWEEP (multiping):
+    - Build range start..255 then 2..start-1 (wraps so we start near current_x).
+    - `multiping([subnet.2 ... subnet.255], count=2, interval=0.1, timeout=0.4,
+       concurrent_tasks=128, privileged=is_root)`.
+    - Collect alive hosts as (x, avg_rtt_ms), sorted ascending by RTT.
+    - If NO host responds: candidates = the whole wrapped scan_range (fallback —
+      we will WG-probe every address anyway).
+    - Else: candidates = alive hosts in RTT order.
+
+  Step 2 — WG HANDSHAKE PROBE of candidates in order:
+    - For each candidate x (respecting stop_event and deadline):
+        endpoint_ip = subnet.x
+        if _probe_endpoint_with_test_tunnel(name, endpoint_ip):
+            working.append(x)
+            if fast: break (first hit is enough)
+            if len(working) >= MAX_WORKING: break
+    - If deadline hit before finding anything -> complete=False.
+    - If no working and ran to end -> return (None, complete=True) (negative result).
+    - Rank working endpoints by RTT (unknown RTT = inf, sorted last);
+      return (lowest-RTT working x, complete=True).
+
+-------------------------------------------------------------------------------
+9.4  _find_next_x(name, subnet, current_x, deadline)  (QUICK recovery walk)
+-------------------------------------------------------------------------------
+  Used by the health monitor. Scans a SMALL window ahead of current_x:
+    window_end = min(255, current_x + 16)
+    scan_range = current_x .. window_end
+    ping sweep just that window; WG-probe candidates in order;
+    return first working x (or (None, complete) if none/budget-exceeded).
+
+-------------------------------------------------------------------------------
+9.5  WG HANDSHAKE PROBE  (the verification primitive)
+-------------------------------------------------------------------------------
+  _probe_endpoint_with_test_tunnel(name, endpoint_ip) -> bool:
+    - If not root: fall back to _ping_ip_confirmed(endpoint_ip) (ping only).
+    - Linux  -> _probe_endpoint_with_test_tunnel_linux()
+    - macOS  -> _probe_endpoint_with_wgquick_table_off()
+    - Windows -> wireguard.exe installtunnelservice path (see below).
+
+  LINUX native probe (zero routing impact):
+    1. iface = f"{name}-probe"; derive peer tunnel IP from loc.address
+       (x.x.x.x -> x.x.x.1; fallback 10.0.0.1).
+    2. Generate probe wg.conf via _generate_probe_wg_conf:
+         [Interface] PrivateKey
+         [Peer] PublicKey, AllowedIPs = peer_ip/32, Endpoint,
+                PersistentKeepalive = 5
+    3. Clean leftover: `ip link delete dev <iface>`.
+    4. `ip link add dev <iface> type wireguard`.
+    5. `wg setconf <iface> <probe conf>`.
+    6. `ip link set up dev <iface>`.
+    7. TRIGGER handshake: open UDP socket, set SO_BINDTODEVICE=<iface>,
+       sendto(b"\x00"*16, (peer_ip, 1)). The packet forces WireGuard to
+       initiate a handshake over that interface without touching the routing
+       table. Failure of the send is expected/ignored.
+    8. Wait up to HANDSHAKE_PROBE_WAIT_SECONDS (8 s) for a recent handshake
+       (via `wg show <iface> latest-handshakes`).
+    9. finally: `ip link delete dev <iface>`; unlink probe conf.
+
+  macOS (wg-quick Table=off):
+    - _generate_probe_quick_conf: [Interface] PrivateKey, Table=off;
+      [Peer] PublicKey, AllowedIPs=peer_ip/32, Endpoint, PersistentKeepalive=15.
+    - `wg-quick up` it, wait for handshake, then down + teardown.
+    - Table=off means no host routes/DNS are changed.
+
+  Windows:
+    - _generate_runtime_conf with override_allowed_ips=peer_ip/32 and
+      interface_name="<name>-probe".
+    - `wireguard.exe /installtunnelservice <conf>` (via _wg_quick_up).
+    - If `wg` CLI unavailable (typical on Windows): treat install success as a
+      PASS (can't read handshake state — avoid falsely killing valid endpoints).
+    - Else wait for recent handshake. finally: down + teardown + unlink conf.
+
+  _wait_for_recent_handshake(iface, peer_public_key, max_wait_s):
+    - Loop until deadline: read `wg show <iface> latest-handshakes`; find the
+      line for peer_public_key; compute age = now - ts; success if age is not
+      None and age <= HANDSHAKE_MAX_AGE_SECONDS (180 s). Sleep 1 s between checks.
+
+  _latest_handshake_age(iface, peer_public_key):
+    - Parse `wg show <iface> latest-handshakes` output lines "PUBKEY TIMESTAMP";
+      match peer key; ts==0 means never handshaken -> None; else return age.
+
+-------------------------------------------------------------------------------
+9.6  Applying scan results
+-------------------------------------------------------------------------------
+  _apply_scan_result(name, result, reconnect):
+    - Under state_lock: if result is None -> current_x=0; else current_x=result,
+      last_known_good_x=result, last_scan_at=now. _save_state().
+    - _refresh_ui().
+    - result None -> status "No reachable endpoint found for <name>"; return False.
+    - else status "Updated <name>: x=<new> (was <old>)" or "(unchanged)".
+    - If reconnect and root and (x changed OR active_location != name):
+        generate runtime conf, teardown old, wg_quick_up; set active_location on
+        success; status "Reconnected ... (old->new)". Else "endpoint unchanged".
+
+  _finalize_unresolved(name): after retries, if last_known_good in 2..255,
+    set current_x = last_known_good (keep button usable); discard scanning.
+
+================================================================================
+  10. HEALTH MONITOR & AUTO-RECOVERY
+================================================================================
+
+  _health_monitor_loop():
+    - Runs forever until stop_event.
+    - Each iteration:
+        if active_location and not speed_testing:
+            healthy, reason = _vpn_healthy(active_location)
+            if healthy: status "<name>: VPN healthy"
+            else:
+                status "<name>: VPN unhealthy (<reason>), trying recovery"
+                _recover_endpoint_quick(active_location, reconnect=True)
+        finally: stop_event.wait(CHECK_INTERVAL_SECONDS)  (60 s)
+
+  _vpn_healthy(name):
+    - Unknown location -> (False, "unknown location").
+    - If `wg` CLI available and interface missing -> (False, "interface missing").
+    - If _internet_ok_confirmed() -> (True, "ok").
+    - Else -> (False, "internet ping failed").
+    (Note: internet reachable => healthy even if handshake is stale.)
+
+  _internet_ok_confirmed(): ping PING_TARGET (1.1.1.1) 3 times with 1 s gaps;
+    return True if ANY succeeds; False only if ALL fail.
+
+  _recover_endpoint_quick(name, reconnect=True):
+    - Add name to scanning_locations; _refresh_ui().
+    - current_x = state current_x; deadline = now + QUICK_SCAN_BUDGET_SECONDS (40 s).
+    - status "Quick scan for <name> (subnet.current_x+)...".
+    - _find_next_x(name, subnet, current_x, deadline).
+    - If no result and complete: fall back to full fast scan
+      _find_best_x(name, subnet, current_x, fast=True, deadline).
+    - If result found -> _apply_scan_result(name, result, reconnect).
+    - If not complete -> "recovery timed out, retrying next cycle" (keep old).
+    - finally: discard scanning; _refresh_ui().
+
+================================================================================
+  11. PERIODIC REFRESH
+================================================================================
+
+  _periodic_refresh_loop():
+    - Wait one full PERIODIC_REFRESH_SECONDS (1800 s) first (so it never
+      competes with the startup scan).
+    - Loop: if not speed_testing: with bulk_scan_lock:
+        _scan_all_locations(verify_last_good=True, fast=True, label="Refresh").
+    - Wait another interval.
+    - NEVER reconnects or disrupts the active tunnel — only updates stored state
+      (all probes use isolated interfaces).
+
+================================================================================
+  12. SPEED TEST WORKFLOW
+================================================================================
+
+  _speed_test_action():
+    - Reject if speed_testing already; require private key; require root/admin.
+    - Confirmation dialog explaining it will disconnect, test each location,
+      then reconnect to the fastest.
+    - Spawn thread -> _run_speed_test_all().
+
+  _run_speed_test_all():
+    - speed_testing = True.
+    - _disconnect_active().
+    - For each ordered location (stop_event checked):
+        * If no valid x -> store None, continue.
+        * status "Speed test: connecting <name>..."; _connect_location(name);
+          if fail -> store None, continue.
+        * If not _internet_ok_confirmed() -> "tunnel not working, skipping";
+          store None; disconnect; continue.
+        * status "measuring..."; mbps = _measure_download_mbps(); store it.
+        * _disconnect_active().
+    - measured = non-None results; if any: fastest = argmax; _connect_location
+      (fastest); status "Fastest: X (Y Mbps), connected/failed".
+    - finally: speed_testing = False; _refresh_ui().
+
+  _measure_download_mbps():
+    - Download SPEED_TEST_URL (3 MB Cloudflare) with urllib, 64 KB reads, 10 s
+      urlopen timeout; stop early if > SPEED_TEST_MAX_SECONDS (15 s).
+    - Return (bytes*8)/elapsed/1e6  Mbps, or None on failure.
+
+  _store_speed(name, mbps): set download_mbps under state_lock; _save_state;
+    _refresh_ui.
+
+  _check_speed_action(): measure current connection's speed in a thread WITHOUT
+    changing the VPN; report to status bar.
+
+================================================================================
+  13. SETTINGS / MANUAL ACTIONS
+================================================================================
+
+  _save_key_action(): non-empty key -> _save_private_key (write
+    private_key.txt + update self.private_key); status "Private key saved".
+
+  _save_subnets_action(): validate each subnet matches ^\d{1,3}\.\d{1,3}\.\d{1,3}$
+    (a.b.c); on invalid show error and abort; else write subnets to state,
+    _save_state, _refresh_ui, status "Subnets saved". (New subnets take effect on
+    the next scan / periodic refresh.)
+
+  _reload_confs_action(): _load_locations() again; status "Confs reloaded";
+    _refresh_ui.
+
+  _disconnect_all_action(): (require root) in a thread, list interfaces, tear
+    down each, set active_location=None, save, refresh, status.
+
+================================================================================
+  14. PING / REACHABILITY PRIMITIVES
+================================================================================
+
+  _ping_ip(ip, timeout_s=0.5): ping3.ping(ip, timeout, unit="s"); True if result
+    is not None and not False.
+  _ping_ip_confirmed(ip): one retry (2 attempts) to avoid false negatives.
+  _ping_ip_edge_failed(ip): 3 attempts, 0.3 s gaps; True only if ALL fail
+    (used historically to confirm a real edge; not central to current flow).
+  _internet_ok(): single ping of PING_TARGET.
+  _internet_ok_confirmed(): 3 attempts with 1 s gaps.
+  _wg_interface_exists(iface): iface in _list_wg_interfaces().
+  _wg_cli_available(): `wg show interfaces` returncode != 127.
+
+================================================================================
+  15. PLATFORM-SPECIFIC BEHAVIOR SUMMARY
+================================================================================
+
+  Linux:
+    - Tunnel up/down: `wg-quick up|down <conf>`.
+    - Probe: native `ip link` + `wg setconf` + SO_BINDTODEVICE UDP trigger
+      (no routing-table impact).
+    - Teardown fallback: `ip link delete dev <iface>`.
+    - Generated confs chmod 600.
+
+  macOS:
+    - Tunnel up/down: `wg-quick up|down <conf>`.
+    - Probe: wg-quick with `Table = off` (userspace wireguard-go, no kernel
+      module / no SO_BINDTODEVICE).
+    - No `ip link` usage; utun devices managed automatically.
+
+  Windows:
+    - Tunnel up/down: `wireguard.exe /installtunnelservice|/uninstalltunnelservice`.
+    - Tunnel identified by config stem (name), not full path.
+    - `wg` CLI usually absent: handshake verification is skipped; a successful
+      service install is treated as a pass (so valid endpoints aren't zeroed).
+    - No chmod on generated confs.
+    - Requires Administrator (self-elevating surfguard.bat).
+
+================================================================================
+  16. CONFIG FILES (.conf) — REQUIRED FORMAT
+================================================================================
+
+  Standard WireGuard config with [Interface] and [Peer]. Example (jp-tok.conf):
+
+      #
+      # Use this configuration with WireGuard client
+      #
+      [Interface]
+      Address = 10.14.0.2/16
+      PrivateKey = <insert_your_private_key_here>
+      DNS = 162.252.172.57, 149.154.159.92
+      [Peer]
+      PublicKey = YJSjrc/WWOjQUyUi4iYcHb7LsWWoCY+2fK8/8VtC/BY=
+      AllowedIPs = 0.0.0.0/0
+      Endpoint = 84.46.145.234:51820
+
+  Rules the app relies on:
+    - One .conf per location; filename stem = location name (must match
+      LOCATION_ORDER to be visible).
+    - Endpoint MUST contain ":" (host:port).
+    - [Peer] PublicKey = server public key (base64).
+    - [Interface] Address = client tunnel address (e.g. 10.14.0.2/16). Used by
+      the probe to DERIVE the peer tunnel IP (x.x.x.1).
+    - The PrivateKey line in the .conf is IGNORED; the key is always injected
+      from confs/private_key.txt at connect time.
+    - AllowedIPs default to 0.0.0.0/0 if omitted.
+
+  The 10 shipped locations and their .conf endpoints (server public keys live
+  inside each file — copy the files as-is when recreating):
+
+      name     conf endpoint IP      note
+      ------   ------------------    -----------------------------
+      jp-tok   84.46.145.234         Tokyo
+      hk-hkg   82.140.188.107        Hong Kong
+      sg-sng   168.91.92.8           Singapore
+      tw-tai   82.21.118.250         Taiwan
+      de-ber   82.24.28.206          Berlin
+      ca-tor   82.21.166.135         Toronto
+      us-lax   89.117.40.8           Los Angeles
+      uk-man   172.102.212.175       Manchester
+      th-bkk   103.176.152.56        Bangkok   (hidden: not in LOCATION_ORDER)
+      us-hou   5.182.103.250         Houston   (hidden: not in LOCATION_ORDER)
+
+  The state.json subnet values can DIFFER from the .conf endpoint subnets
+  because the app re-derives/overrides them ("Save Subnets" or historical
+  scans). The .conf Endpoint is only the INITIAL seed; the real subnet used for
+  scanning lives in state.json.
+
+================================================================================
+  17. PRIVATE KEY
+================================================================================
+
+  - Stored at confs/private_key.txt, single line, no spaces (base64, 44 chars).
+  - Loaded at startup by _load_private_key(); written by _save_private_key().
+  - Empty key => connect/speed-test actions are blocked with a dialog.
+  - chmod 600 recommended (done automatically for generated confs on Unix).
+  - (The shipped file contains a real key — do not commit it to public repos;
+    keep it out of summary documents and out of version control.)
+
+================================================================================
+  18. BUILD & PACKAGING
+================================================================================
+
+  Makefile targets:
+    run:         python3 surfguard.py
+    build-linux: python3 -m PyInstaller --onefile --name surfguard surfguard.py
+    clean:       rm -rf build dist __pycache__ *.spec
+
+  surfguard.spec (PyInstaller):
+    - Analysis(['surfguard.py']), onefile EXE, name 'surfguard',
+      console=True (terminal attached), upx=True, strip=False.
+    - No extra datas/hiddenimports declared.
+    - Output binary appears in dist/surfguard.
+    - When frozen, _resolve_app_dir() finds confs/ next to (or above) the exe.
+
+================================================================================
+  19. STANDALONE SPEED TEST UTILITY (download_speed_test.py)
+================================================================================
+
+  A separate, self-contained script (stdlib only) that measures download speed
+  from Cloudflare's on-demand file endpoint:
+    default URL: https://speed.cloudflare.com/__down?bytes=1000000  (1 MB)
+    CLI: --url, --size, --runs (default 3), --timeout (default 30 s)
+    Reads in 64 KB chunks; reports MB/s and Mbps per run + average.
+  It duplicates the logic later embedded in SurfGuardApp._measure_download_mbps
+  (which uses a 3 MB payload and a 15 s cap instead).
+
+================================================================================
+  20. STEP-BY-STEP RECREATION GUIDE
+================================================================================
+
+  To rebuild the project from this document:
+
+  1. Create the directory tree (section 3) with confs/, and the scripts.
+
+  2. Write surfguard.py implementing, in order:
+     a. Imports & platform flags & constants (section 4).
+     b. _resolve_app_dir + path globals (section 5).
+     c. LocationConfig dataclass (section 6.1).
+     d. SurfGuardApp class with the full method set described in sections
+        8-14. Reproduce the method names and responsibilities listed below
+        (this is the complete inventory):
+
+        Initialization / state:
+          __init__, _setup_logging, _on_main_thread, _post_ui, _drain_ui_queue,
+          _schedule_refresh, _set_status, _load_state, _save_state,
+          _load_private_key, _save_private_key, _parse_conf, _load_locations,
+          _ensure_location_state, _ordered_names
+
+        UI:
+          _build_ui, _refresh_ui
+
+        User actions:
+          _save_key_action, _save_subnets_action, _reload_confs_action,
+          _check_speed_action, _speed_test_action, _toggle_connection,
+          _disconnect_all_action
+
+        Connection:
+          _generate_runtime_conf, _wg_quick_up, _wg_quick_down,
+          _disconnect_active, _connect_location, _teardown_interface,
+          _teardown_interface_windows, _list_wg_interfaces,
+          _startup_sync_vpn_state
+
+        Scanning:
+          _startup_scan_all, _scan_all_locations, _scan_one_location,
+          _finalize_unresolved, _find_best_x, _find_next_x, _apply_scan_result,
+          _has_valid_x
+
+        Probing / handshake:
+          _probe_endpoint_with_test_tunnel,
+          _probe_endpoint_with_test_tunnel_linux,
+          _probe_endpoint_with_wgquick_table_off,
+          _generate_probe_wg_conf, _generate_probe_quick_conf,
+          _derive_probe_allowed_ip, _derive_probe_peer_ip,
+          _wait_for_recent_handshake, _latest_handshake_age, _wg_cli_available
+
+        Ping / health:
+          _ping_ip, _ping_ip_confirmed, _ping_ip_edge_failed,
+          _fast_ping_candidates, _internet_ok, _internet_ok_confirmed,
+          _wg_interface_exists, _vpn_healthy
+
+        Background loops:
+          _health_monitor_loop, _periodic_refresh_loop, _recover_endpoint_quick,
+          _pre_scan_disconnect_if_needed
+
+        Speed:
+          _measure_download_mbps, _store_speed, _run_speed_test_all
+
+        Lifecycle:
+          _on_close, main()
+
+     c. Implement main() (section 8.3) and the `if __name__ == "__main__"` guard.
+
+  3. Write launch_surfguard.sh, reset_wireguard.sh, surfguard.bat (sections 8.1,
+     8.1b, 8.2).
+
+  4. Write requirements.txt, Makefile, surfguard.spec (sections 2, 18).
+
+  5. Populate confs/ with the private key and the location .conf files
+     (sections 16, 17).
+
+  6. Install & run (per README):
+       python3 -m venv .venv && source .venv/bin/activate
+       pip install -r requirements.txt
+       sudo apt install wireguard wireguard-tools python3-tk   # Linux
+       chmod +x launch_surfguard.sh reset_wireguard.sh
+       ./launch_surfguard.sh
+     Windows: install WireGuard for Windows; double-click surfguard.bat.
+
+  7. Verify:
+       - App window (1020x406, dark theme) opens.
+       - Startup scan fills each location with an IP:port within ~1-3 min.
+       - Clicking a location connects (button turns green, "● CONNECTED").
+       - "Disconnect All" tears everything down.
+       - Health monitor recovers after an endpoint goes stale.
+
+================================================================================
+  21. KEY INVARIANTS & EDGE CASES (IMPORTANT FOR CORRECTNESS)
+================================================================================
+
+  - One slow location must never block others: handled by the per-location
+    budget (60 s) + deferred queue + 3 rounds (section 9.1).
+  - Background scans must not disrupt an active VPN: handled by isolated probe
+    interfaces (Linux native / Table=off / Windows service) and by the
+    periodic refresh only updating state, never reconnecting (section 11).
+  - Health monitor must avoid false reconnects on brief internet blips: handled
+    by 3-ping confirmation before declaring unhealthy (section 10).
+  - Thread safety: all cross-thread UI mutations go through ui_queue
+    (sections 7). State mutations are under state_lock.
+  - Graceful shutdown: WM_DELETE_WINDOW -> _on_close sets stop_event, saves
+    state, destroys root; all daemon loops check stop_event.
+  - Missing `wg`/`wg-quick`/`wireguard.exe` must not crash: _run_cmd converts
+    FileNotFoundError/Timeout into non-zero return codes (section 8.7).
+  - Windows has no `wg` CLI: handshake verification is skipped and install
+    success = pass, to avoid zeroing valid endpoints (sections 9.5, 15).
+  - .conf PrivateKey is always ignored; the authoritative key is
+    private_key.txt (section 16).
+
+================================================================================
+  END OF DOCUMENT
+================================================================================

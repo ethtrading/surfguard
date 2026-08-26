@@ -11,11 +11,11 @@ Features:
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import platform
-import re
 import socket
 import subprocess
 import sys
@@ -103,7 +103,7 @@ class SurfGuardApp:
     def __init__(self, root: Tk) -> None:
         self.root = root
         self.root.title("SurfGuard")
-        self.root.geometry("1020x406")
+        self.root.geometry("1020x440")
         self.root.resizable(False, False)
         self.root.configure(bg="#1e1e2e")
 
@@ -128,6 +128,7 @@ class SurfGuardApp:
 
         self.status_var = StringVar(value="Ready")
         self.key_var = StringVar(value=self.private_key)
+        self.protection_var = StringVar(value="DISCONNECTED \u2014 UNPROTECTED")
 
         self.location_buttons: dict[str, Button] = {}
         self.location_labels: dict[str, Label] = {}
@@ -136,6 +137,7 @@ class SurfGuardApp:
         self.default_button_bg = ""
         self.scanning_locations: set[str] = set()
         self.speed_testing = False
+        self.scan_reasons: dict[str, str] = {}
 
         self._build_ui()
         self.root.after(40, self._drain_ui_queue)
@@ -156,6 +158,9 @@ class SurfGuardApp:
         self.refresh_thread.start()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        if self.private_key and not self._is_valid_private_key(self.private_key):
+            key_notice = "Warning: private_key.txt is not a valid WireGuard key; scans may fail."
+            self.startup_notice = (self.startup_notice + " " if self.startup_notice else "") + key_notice
         if self.startup_notice:
             self._set_status(self.startup_notice)
         else:
@@ -210,8 +215,15 @@ class SurfGuardApp:
     def _load_state(self) -> dict:
         if STATE_FILE.exists():
             try:
-                return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
+                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                # Guard against a file that is valid JSON but not an object
+                # (e.g. [], null, "text") which would crash the app downstream.
+                if isinstance(data, dict):
+                    if not isinstance(data.get("locations"), dict):
+                        data["locations"] = {}
+                    data.setdefault("active_location", None)
+                    return data
+            except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 pass
         return {"locations": {}, "active_location": None}
 
@@ -223,11 +235,30 @@ class SurfGuardApp:
     def _load_private_key(self) -> str:
         if not PRIVATE_KEY_FILE.exists():
             return ""
-        return PRIVATE_KEY_FILE.read_text(encoding="utf-8").strip()
+        try:
+            return PRIVATE_KEY_FILE.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            logging.warning("Failed to read private key file %s", PRIVATE_KEY_FILE)
+            return ""
 
     def _save_private_key(self, key: str) -> None:
         PRIVATE_KEY_FILE.write_text(key.strip() + "\n", encoding="utf-8")
         self.private_key = key.strip()
+
+    @staticmethod
+    def _is_valid_private_key(key: str) -> bool:
+        """True when `key` is a plausible WireGuard private key.
+
+        WireGuard private keys are 44-char base64 strings decoding to 32 bytes.
+        """
+        key = (key or "").strip()
+        if len(key) != 44:
+            return False
+        try:
+            raw = base64.b64decode(key, validate=True)
+        except Exception:
+            return False
+        return len(raw) == 32
 
     def _parse_conf(self, conf_path: Path) -> LocationConfig:
         lines = conf_path.read_text(encoding="utf-8").splitlines()
@@ -279,10 +310,31 @@ class SurfGuardApp:
 
         state_locs = self.state.setdefault("locations", {})
         item = state_locs.setdefault(loc.name, {})
-        item.setdefault("subnet", subnet)
-        item.setdefault("current_x", x)
-        item.setdefault("last_known_good_x", x)
-        item.setdefault("endpoint_port", loc.endpoint_port)
+
+        # The endpoint port always reflects the .conf — there is no UI override.
+        item["endpoint_port"] = loc.endpoint_port
+
+        if "subnet" not in item:
+            # Fresh location: derive everything from the .conf.
+            item["subnet"] = subnet
+            item["current_x"] = x
+            item["last_known_good_x"] = x
+            item["conf_subnet"] = subnet
+            return
+
+        # Remember the .conf subnet so we can detect when the user edits a .conf
+        # Endpoint. Existing state predates this field, so default to the current
+        # conf subnet (meaning "no change detected yet").
+        old_conf_subnet = item.get("conf_subnet", subnet)
+        item["conf_subnet"] = subnet
+
+        # If the .conf Endpoint subnet changed AND the stored subnet was derived
+        # from the old .conf value (rather than a manual user override), adopt
+        # the new subnet and reset the discovered endpoint.
+        if subnet != old_conf_subnet and item.get("subnet") == old_conf_subnet:
+            item["subnet"] = subnet
+            item["current_x"] = x
+            item["last_known_good_x"] = x
 
     def _ordered_names(self) -> list[str]:
         """Return location names in the preferred display order, excluding unlisted locations."""
@@ -306,6 +358,14 @@ class SurfGuardApp:
         STATUS_BG = "#181825"
 
         self.default_button_bg = BTN_BG
+
+        # ── Protection banner (top) ───────────────────────────────────
+        self.protection_label = Label(
+            self.root, textvariable=self.protection_var, anchor=W,
+            font=("Helvetica", 11, "bold"), bg="#7f1d1d", fg="#ffffff",
+            padx=10, pady=6,
+        )
+        self.protection_label.pack(side=TOP, fill=X)
 
         top = Frame(self.root, bg=BG)
         top.pack(fill=BOTH, expand=True, padx=0, pady=0)
@@ -395,6 +455,7 @@ class SurfGuardApp:
         for txt, cmd in (
             ("Save Subnets",  self._save_subnets_action),
             ("Reload Confs",  self._reload_confs_action),
+            ("Scan Now",      self._scan_now_action),
         ):
             Button(action_row1, text=txt, command=cmd,
                    bg=BTN_BG, fg=BTN_FG, activebackground=ACCENT,
@@ -434,6 +495,13 @@ class SurfGuardApp:
         BTN_FG         = "#ffffff"
 
         active = self.active_location
+        if active and active in self.locations:
+            self.protection_var.set(f"VPN CONNECTED \u2014 PROTECTED ({active.upper()})")
+            self.protection_label.configure(bg="#1e6b3c", fg="#ffffff")
+        else:
+            self.protection_var.set("VPN DISCONNECTED \u2014 UNPROTECTED")
+            self.protection_label.configure(bg="#7f1d1d", fg="#ffffff")
+
         for name in self._ordered_names():
             loc = self.locations[name]
             st = self.state["locations"].get(name, {})
@@ -444,7 +512,13 @@ class SurfGuardApp:
                 self.location_labels[name].configure(text=f"  SCANNING...  {endpoint}")
                 self.location_buttons[name].configure(bg=SCANNING_BG, fg=BTN_FG, state="disabled")
             elif not self._has_valid_x(st):
-                self.location_labels[name].configure(text=f"  IP NOT FOUND  {st.get('subnet', '?.?.?')}.?")
+                reason_txt = {"no-ping-replies": "no ping", "no-wg-handshake": "no handshake"}.get(
+                    st.get("scan_reason", ""), ""
+                )
+                label = f"  IP NOT FOUND  {st.get('subnet', '?.?.?')}.?"
+                if reason_txt:
+                    label += f" [{reason_txt}]"
+                self.location_labels[name].configure(text=label)
                 self.location_buttons[name].configure(bg=NOTFOUND_BG, fg=BTN_FG, state="disabled")
             else:
                 current_x = int(st.get('current_x', 0))
@@ -472,26 +546,67 @@ class SurfGuardApp:
         if not key:
             messagebox.showerror("Invalid Key", "Private key cannot be empty")
             return
+        if not self._is_valid_private_key(key):
+            messagebox.showerror(
+                "Invalid Key",
+                "Private key must be a 44-character base64 string (32 bytes).",
+            )
+            return
         self._save_private_key(key)
         self._set_status("Private key saved")
 
     def _save_subnets_action(self) -> None:
-        pattern = re.compile(r"^\d{1,3}\.\d{1,3}\.\d{1,3}$")
+        def _valid_subnet(subnet: str) -> bool:
+            parts = subnet.split(".")
+            return (
+                len(parts) == 3
+                and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
+            )
+
+        changed = False
         for name, entry in self.subnet_entries.items():
             subnet = entry.get().strip()
-            if not pattern.match(subnet):
-                messagebox.showerror("Invalid subnet", f"{name}: expected a.b.c")
+            if not _valid_subnet(subnet):
+                messagebox.showerror("Invalid subnet", f"{name}: expected a.b.c (each 0-255)")
                 return
-            self.state["locations"][name]["subnet"] = subnet
+            st = self.state["locations"][name]
+            if st.get("subnet") != subnet:
+                changed = True
+            st["subnet"] = subnet
 
         self._save_state()
         self._refresh_ui()
-        self._set_status("Subnets saved")
+        if changed:
+            self._set_status("Subnets saved. Re-scanning endpoints...")
+            self._run_scan_async(verify_last_good=True, fast=False, label="Re-scan")
+        else:
+            self._set_status("Subnets saved")
+
+    def _run_scan_async(self, *, verify_last_good: bool, fast: bool, label: str) -> None:
+        """Run a full endpoint scan in a background thread (thread-safe)."""
+        def _run() -> None:
+            if self.speed_testing:
+                self._set_status(f"{label} skipped: speed test in progress.")
+                return
+            with self.bulk_scan_lock:
+                self._scan_all_locations(verify_last_good=verify_last_good, fast=fast, label=label)
+            self._set_status(f"{label} complete.")
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _scan_now_action(self) -> None:
+        self._run_scan_async(verify_last_good=True, fast=False, label="Manual scan")
 
     def _reload_confs_action(self) -> None:
         self.locations = self._load_locations()
-        self._set_status("Confs reloaded")
+        # Re-sync the subnet entry fields with any values adopted from the .conf.
+        for name, entry in self.subnet_entries.items():
+            if name in self.state["locations"]:
+                entry.delete(0, END)
+                entry.insert(0, self.state["locations"][name].get("subnet", ""))
+        self._set_status("Confs reloaded. Re-scanning endpoints...")
         self._refresh_ui()
+        self._run_scan_async(verify_last_good=True, fast=False, label="Reload scan")
 
     def _check_speed_action(self) -> None:
         """Measure the current connection's download speed without touching the VPN."""
@@ -511,6 +626,12 @@ class SurfGuardApp:
             return
         if not self.private_key:
             messagebox.showerror("Missing key", "private_key.txt is empty")
+            return
+        if not self._is_valid_private_key(self.private_key):
+            messagebox.showerror(
+                "Invalid key",
+                "private_key.txt is not a valid WireGuard key (44-char base64).",
+            )
             return
         if not self._is_root():
             if IS_WINDOWS:
@@ -649,10 +770,32 @@ class SurfGuardApp:
             )
 
     def _list_wg_interfaces(self) -> list[str]:
+        if IS_WINDOWS:
+            return self._list_wg_tunnel_services()
         result = self._run_cmd(["wg", "show", "interfaces"], timeout=10)
         if result.returncode != 0:
             return []
         return [x for x in result.stdout.strip().split() if x]
+
+    def _list_wg_tunnel_services(self) -> list[str]:
+        """Enumerate WireGuard tunnel services on Windows.
+
+        WireGuard for Windows installs each tunnel as a service named
+        "WireGuardTunnel$<name>". The `wg` CLI is typically absent, so we query
+        the service control manager and strip the prefix to recover tunnel names.
+        """
+        result = self._run_cmd(["sc", "query", "type=", "service", "state=", "all"], timeout=10)
+        if result.returncode != 0:
+            return []
+        prefix = "WireGuardTunnel$"
+        names: list[str] = []
+        for line in result.stdout.splitlines():
+            s = line.strip()
+            if s.startswith("SERVICE_NAME:"):
+                svc = s.split(":", 1)[1].strip()
+                if svc.startswith(prefix):
+                    names.append(svc[len(prefix):])
+        return names
 
     def _teardown_interface(self, iface: str) -> tuple[bool, str]:
         if IS_WINDOWS:
@@ -1138,12 +1281,26 @@ class SurfGuardApp:
         if ok:
             self.active_location = name
             self.state["locations"][name]["last_connect_ok"] = int(time.time())
-            self._set_status(f"Connected {name}")
+            self._set_status(f"Connected {name} — verifying tunnel...")
+            self._verify_connection_async(name)
         else:
             self._set_status(f"Connect failed for {name}: {out}")
         self._refresh_ui()
         self._save_state()
         return ok
+
+    def _verify_connection_async(self, name: str) -> None:
+        """Confirm internet actually flows through the tunnel shortly after connect."""
+        def _run() -> None:
+            time.sleep(1)
+            if self.active_location != name:
+                return
+            if self._internet_ok_confirmed():
+                self._set_status(f"Connected {name} — verified")
+            else:
+                self._set_status(f"Connected {name} but no internet yet; will auto-recover")
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def _toggle_connection(self, name: str) -> None:
         if self.speed_testing:
@@ -1152,6 +1309,13 @@ class SurfGuardApp:
 
         if not self.private_key:
             messagebox.showerror("Missing key", "private_key.txt is empty")
+            return
+
+        if not self._is_valid_private_key(self.private_key):
+            messagebox.showerror(
+                "Invalid key",
+                "private_key.txt is not a valid WireGuard key (44-char base64).",
+            )
             return
 
         if not self._is_root():
@@ -1177,7 +1341,11 @@ class SurfGuardApp:
         if self.active_location:
             self._disconnect_active()
 
-        self._connect_location(name)
+        if not self._connect_location(name):
+            messagebox.showerror(
+                "Connect failed",
+                f"Could not connect to {name}. See the status bar / log for details.",
+            )
 
     def _ping_ip(self, ip: str, timeout_s: float = 0.5) -> bool:
         try:
@@ -1249,7 +1417,14 @@ class SurfGuardApp:
         return False
 
     def _wg_interface_exists(self, iface: str) -> bool:
+        if IS_WINDOWS:
+            return self._wg_tunnel_service_exists(iface)
         return iface in self._list_wg_interfaces()
+
+    def _wg_tunnel_service_exists(self, iface: str) -> bool:
+        """True when a WireGuard tunnel service named for `iface` exists on Windows."""
+        result = self._run_cmd(["sc", "query", f"WireGuardTunnel${iface}"], timeout=10)
+        return result.returncode == 0
 
     def _wg_cli_available(self) -> bool:
         """True when the `wg` CLI is installed (needed to read handshake state).
@@ -1286,9 +1461,9 @@ class SurfGuardApp:
         if name not in self.locations:
             return False, "unknown location"
 
-        # When the `wg` CLI is absent (common on Windows) we can't enumerate
-        # interfaces, so skip that check and rely on the internet ping below.
-        if self._wg_cli_available():
+        # On Windows the `wg` CLI is often absent, but we can still verify the
+        # tunnel service via the service control manager.
+        if IS_WINDOWS or self._wg_cli_available():
             if not self._wg_interface_exists(name):
                 return False, "interface missing"
 
@@ -1332,15 +1507,23 @@ class SurfGuardApp:
         rtt_map: dict[int, float] = {x: rtt for x, rtt in alive_with_rtt}
         alive_set = set(rtt_map)
 
-        # Build candidate list: alive IPs in RTT order, or full range if no ICMP replies
+        # Build candidate list: alive IPs in RTT order, or full range if no ICMP replies.
+        # Crucially, when at least one host answers ICMP but none handshake, we must
+        # still fall back to probing the rest of the range — a WireGuard endpoint may
+        # drop or rate-limit ICMP while still completing a handshake.
         if not alive_set:
             logging.info("[SCAN] No ICMP responses — will WG-probe all %d addresses.", len(scan_range))
             self._set_status(f"No ping replies; WG-probing all {len(scan_range)} IPs...")
             candidates = scan_range
         else:
-            candidates = [x for x, _ in alive_with_rtt]  # RTT-sorted order
-            logging.info("[SCAN] Step 2: WG-probing %d candidate(s)", len(candidates))
-            self._set_status(f"[Step 2] WG probing {len(candidates)} candidate(s)...")
+            alive_candidates = [x for x, _ in alive_with_rtt]  # RTT-sorted order
+            fallback = [x for x in scan_range if x not in alive_set]
+            candidates = alive_candidates + fallback
+            logging.info(
+                "[SCAN] Step 2: WG-probing %d candidate(s) (then %d fallback)",
+                len(alive_candidates), len(fallback),
+            )
+            self._set_status(f"[Step 2] WG probing {len(alive_candidates)} candidate(s)...")
 
         # Step 2: WG-probe candidates
         working: list[int] = []
@@ -1367,6 +1550,7 @@ class SurfGuardApp:
                 logging.info("[SCAN] %s: scan budget reached before finding an endpoint", name)
             else:
                 logging.info("[SCAN] No working endpoint found for %s in %s.2-255", name, subnet)
+                self.scan_reasons[name] = "no-ping-replies" if not alive_set else "no-wg-handshake"
             return None, complete
 
         # Rank by RTT; endpoints without ICMP data sorted last
@@ -1390,13 +1574,17 @@ class SurfGuardApp:
         logging.info("[QUICK] %s: ping window %s.%d-%d...", name, subnet, current_x, window_end)
         self._set_status(f"[Quick Step 1] Multiping {subnet}.{current_x}-{window_end}...")
         alive = {x for x, _ in self._fast_ping_candidates(subnet, current_x, window_end)}
-        candidates = [x for x in scan_range if x in alive]
 
-        if not candidates:
+        if not alive:
             logging.info("[QUICK] No ping replies in window — probing all %d IPs.", len(scan_range))
             candidates = scan_range
         else:
-            logging.info("[QUICK] Candidates: %s", candidates)
+            # Ping-repliers first, then the rest of the window as fallback so a
+            # WireGuard endpoint that drops ICMP is still probed.
+            alive_candidates = [x for x in scan_range if x in alive]
+            fallback = [x for x in scan_range if x not in alive]
+            candidates = alive_candidates + fallback
+            logging.info("[QUICK] Candidates: %s (then %d fallback)", alive_candidates, len(fallback))
 
         for x in candidates:
             if self.stop_event.is_set():
@@ -1425,10 +1613,13 @@ class SurfGuardApp:
 
             if result is None:
                 st["current_x"] = 0
+                st["scan_reason"] = self.scan_reasons.get(name, "no-wg-handshake")
+                st["last_scan_at"] = int(time.time())
             else:
                 st["current_x"] = result
                 st["last_known_good_x"] = result
                 st["last_scan_at"] = int(time.time())
+                st.pop("scan_reason", None)
             self._save_state()
 
         self._refresh_ui()
@@ -1444,17 +1635,17 @@ class SurfGuardApp:
             self._set_status(f"{name}: x={new_x} (unchanged)")
 
         if reconnect and self._is_root():
-            if new_x != old_x or self.active_location != name:
-                conf = self._generate_runtime_conf(name)
-                self._teardown_interface(name)
-                ok, out = self._wg_quick_up(conf)
-                if ok:
-                    self.active_location = name
-                    self._set_status(f"Reconnected {name} after endpoint refresh ({old_x}->{new_x})")
-                else:
-                    self._set_status(f"Reconnect failed for {name}: {out}")
+            # The health monitor only calls recovery when the tunnel is already
+            # unhealthy (interface missing or internet failed), so always bring
+            # the tunnel back up — even when the endpoint octet is unchanged.
+            conf = self._generate_runtime_conf(name)
+            self._teardown_interface(name)
+            ok, out = self._wg_quick_up(conf)
+            if ok:
+                self.active_location = name
+                self._set_status(f"Reconnected {name} after endpoint refresh ({old_x}->{new_x})")
             else:
-                self._set_status(f"{name}: endpoint unchanged ({new_x}), no reconnect needed")
+                self._set_status(f"Reconnect failed for {name}: {out}")
 
         return True
 
@@ -1471,6 +1662,12 @@ class SurfGuardApp:
                     "Root required",
                     "WireGuard commands require root. Run app with sudo.",
                 )
+            return
+
+        if not messagebox.askyesno(
+            "Disconnect All",
+            "Tear down all active WireGuard interfaces? Your connection will be unprotected.",
+        ):
             return
 
         def _run() -> None:
@@ -1518,13 +1715,13 @@ class SurfGuardApp:
                 result, complete = self._find_best_x(name, subnet, current_x, fast=True, deadline=deadline)
             if result is not None:
                 return self._apply_scan_result(name, result, reconnect)
-            if not complete:
-                # Ran out of budget before a definitive answer — keep the old
-                # endpoint so the active tunnel and UI stay put.
-                logging.info("[QUICK] %s: recovery budget reached; retrying next cycle", name)
-                self._set_status(f"{name}: recovery timed out, retrying next cycle")
-                return False
-            return self._apply_scan_result(name, None, reconnect)
+            # No endpoint found (budget exhausted OR complete failure). During
+            # recovery we must NOT wipe current_x: a total internet loss, for
+            # example, makes the scan fail and would otherwise disable the
+            # location. Keep the last-known-good endpoint and retry next cycle.
+            logging.info("[QUICK] %s: no endpoint found; keeping current endpoint, retrying next cycle", name)
+            self._set_status(f"{name}: no endpoint found, retrying next cycle")
+            return False
         finally:
             self.scanning_locations.discard(name)
             self._refresh_ui()
