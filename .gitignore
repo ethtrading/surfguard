@@ -6,3 +6,4 @@ logs/
 generated/
 dist/surfguard
 build/
+.github_key
