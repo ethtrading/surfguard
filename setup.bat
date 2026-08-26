@@ -9,7 +9,7 @@ echo.
 
 rem ---- 1. Create the Python virtual environment ----
 if not exist ".venv\Scripts\python.exe" (
-    echo [1/3] Creating virtual environment (.venv)...
+    echo [1/3] Creating virtual environment ^(.venv^)...
     python -m venv .venv
     if errorlevel 1 (
         echo.
