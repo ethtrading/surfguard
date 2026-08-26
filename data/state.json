@@ -142,6 +142,6 @@
       "conf_subnet": "89.117.40"
     }
   },
-  "active_location": "jp-tok",
+  "active_location": null,
   "use_high_ip": false
 }
