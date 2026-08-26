@@ -5,3 +5,4 @@ logs/
 *.log
 generated/
 dist/surfguard
+build/
