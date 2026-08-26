@@ -12,8 +12,7 @@
       "working_endpoints": [
         149
       ],
-      "conf_subnet": "82.21.166",
-      "download_mbps": 2.5727078549083098
+      "conf_subnet": "82.21.166"
     },
     "de-ber": {
       "subnet": "82.21.174",
@@ -27,8 +26,7 @@
       "working_endpoints": [
         250
       ],
-      "conf_subnet": "82.24.28",
-      "download_mbps": 1.5918202301761335
+      "conf_subnet": "82.24.28"
     },
     "hk-hkg": {
       "subnet": "82.140.188",
@@ -42,23 +40,21 @@
       "working_endpoints": [
         121
       ],
-      "conf_subnet": "82.140.188",
-      "download_mbps": null
+      "conf_subnet": "82.140.188"
     },
     "jp-tok": {
       "subnet": "84.46.145",
       "current_x": 128,
       "last_known_good_x": 128,
       "endpoint_port": 51820,
-      "last_connect_ok": 1787754933,
+      "last_connect_ok": 1787756393,
       "last_scan_at": 1787750454,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
         248
       ],
-      "conf_subnet": "84.46.145",
-      "download_mbps": 3.0116968700401365
+      "conf_subnet": "84.46.145"
     },
     "sg-sng": {
       "subnet": "151.244.107",
@@ -72,8 +68,7 @@
       "working_endpoints": [
         22
       ],
-      "conf_subnet": "168.91.92",
-      "download_mbps": 3.142921207538751
+      "conf_subnet": "168.91.92"
     },
     "th-bkk": {
       "subnet": "103.176.152",
@@ -89,18 +84,17 @@
     },
     "tw-tai": {
       "subnet": "82.21.118",
-      "current_x": 239,
-      "last_known_good_x": 239,
+      "current_x": 122,
+      "last_known_good_x": 122,
       "endpoint_port": 51820,
-      "last_scan_at": 1787641786,
+      "last_scan_at": 1787756421,
       "last_connect_ok": 1787754961,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
         11
       ],
-      "conf_subnet": "82.21.118",
-      "download_mbps": 1.9341531009787216
+      "conf_subnet": "82.21.118"
     },
     "uk-man": {
       "subnet": "151.240.34",
@@ -108,12 +102,11 @@
       "last_known_good_x": 253,
       "endpoint_port": 51820,
       "last_connect_ok": 1787755029,
-      "last_scan_at": 1787324992,
+      "last_scan_at": 1787756441,
       "low_x": 55,
       "high_x": 182,
       "working_endpoints": [],
-      "conf_subnet": "172.102.212",
-      "download_mbps": 1.5998049824717877
+      "conf_subnet": "172.102.212"
     },
     "us-hou": {
       "subnet": "5.182.103",
@@ -138,10 +131,9 @@
       "working_endpoints": [
         18
       ],
-      "conf_subnet": "89.117.40",
-      "download_mbps": null
+      "conf_subnet": "89.117.40"
     }
   },
-  "active_location": "sg-sng",
+  "active_location": "jp-tok",
   "use_high_ip": false
 }
