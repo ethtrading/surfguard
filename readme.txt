@@ -81,13 +81,15 @@ INSTALLATION
       pip install -r requirements.txt
 
    Note: requirements.txt installs the two runtime Python packages the app
-   actually imports — ping3 (ICMP ping) and icmplib (batch ping scanning).
-   PyInstaller is optional and only needed to build a standalone binary.
-   You MUST run `pip install -r requirements.txt` after creating the venv;
-   skipping it makes the app crash on startup with
-   "ModuleNotFoundError: No module named 'ping3'". The two system dependencies
-   (wireguard-tools and python3-tk) still have to be installed via the system
-   package manager — they cannot be managed by pip.
+   actually imports — ping3 (single-host ping checks) and icmplib (batch ping
+   scanning on Linux/macOS). On Windows the batch scan uses the system `ping`
+   command instead, so no raw sockets or Administrator rights are needed for
+   Step 1. PyInstaller is optional and only needed to build a standalone
+   binary. You MUST run `pip install -r requirements.txt` after creating the
+   venv; skipping it makes the app crash on startup with
+   "ModuleNotFoundError: No module named 'ping3'". The system dependencies
+   (WireGuard, wireguard-tools on Linux/macOS, and python3-tk) still have to be
+   installed via the system package manager — they cannot be managed by pip.
 
 3. Make the launch scripts executable (Linux / macOS only):
 
@@ -212,12 +214,16 @@ HOW THE IP SCAN WORKS
 WireGuard servers in a cluster share a subnet block and the live endpoint IP
 shifts over time. SurfGuard finds the current live IP automatically:
 
-  1. Multiping — batch-pings every address in the subnet (x=2..255) with
-     icmplib and ranks the responding hosts by round-trip time.
+  1. Ping sweep — batch-pings every address in the subnet (x=2..255) and
+     ranks the responding hosts by round-trip time. On Linux/macOS this uses
+     icmplib (with an OS-ping fallback if icmplib is unavailable); on Windows
+     it uses the system `ping` command in parallel — no raw sockets or
+     Administrator rights are required, and results match a manual ping.
   2. WG handshake probe — each responding candidate is verified by bringing
-     up an isolated WireGuard probe interface and waiting for a real handshake
-     (up to HANDSHAKE_PROBE_WAIT_SECONDS). Only addresses that complete a
-     handshake are considered working.
+     up an isolated WireGuard probe interface (Table=off, PersistentKeepalive=1)
+     and waiting for a real handshake (up to HANDSHAKE_PROBE_WAIT_SECONDS).
+     Only addresses that complete a handshake are considered working. On
+     Windows the handshake is read with wg.exe (shipped next to wireguard.exe).
   3. Selection — candidates are probed in round-trip-time order, so the first
      successful handshake is already the lowest-RTT working endpoint.
 
@@ -285,6 +291,16 @@ How connect/disconnect works on Windows:
   This is equivalent to wg-quick up/down on Linux. The tunnel name matches the
   .conf filename stem (e.g. jp-tok for jp-tok.conf).
 
+  Disconnect is synchronous: the app stops the tunnel service first
+  (`sc stop WireGuardTunnel$<name>`) and then waits for it to be fully removed
+  before reinstalling the same name. wireguard.exe's /uninstalltunnelservice is
+  asynchronous on its own, so without this wait a rapid reinstall could fail
+  with "Tunnel already installed and running".
+
+  Handshake verification uses wg.exe (resolved next to wireguard.exe) rather
+  than a bare `wg` command, so `wg show latest-handshakes` works on Windows
+  even when PATH is trimmed in an elevated shell.
+
 Generated conf files on Windows:
   Stored in the generated\ subfolder. File permissions (chmod 600) are not set
   on Windows — ensure the folder is not accessible to other users if security
@@ -295,8 +311,11 @@ Non-admin mode:
   commands will fail. A warning dialog will prompt you to relaunch as admin.
 
 Ping behaviour on Windows:
-  SurfGuard pings via the cross-platform ping3 and icmplib Python libraries,
-  so no system ping command or per-platform flags are needed.
+  The batch IP scan (Step 1) uses the system `ping` command in parallel —
+  no raw sockets or Administrator rights are required, and the results match
+  what a manual `ping` would show. Single-host health checks (e.g. pinging
+  1.1.1.1) use the ping3 Python library, which requires elevation (the .bat
+  launcher self-elevates, so this is handled automatically).
 
 Windows launcher:
   Use surfguard.bat (self-elevating). The launch_surfguard.sh and
@@ -334,6 +353,14 @@ Windows: "The system cannot find the file specified" on connect:
 Windows: tunnel stays active after closing the app:
   Open Task Manager → Services and stop the WireGuard tunnel service manually,
   or run: wireguard.exe /uninstalltunnelservice <name>  (as Administrator).
+
+Windows: "tunnel already installed and running" during a scan:
+  Older builds could hit this when a leftover probe tunnel (WireGuardTunnel$*
+  services named <location>-probe) was still stopping and got reinstalled too
+  quickly. Current builds wait for full removal first. If you still see it
+  after upgrading, clear the leftover probe tunnel manually (as Administrator):
+      sc stop WireGuardTunnel$<location>-probe
+      wireguard.exe /uninstalltunnelservice <location>-probe
 
 Stale interface on relaunch (Linux/macOS):
   reset_wireguard.sh handles this automatically. Run it manually if needed:

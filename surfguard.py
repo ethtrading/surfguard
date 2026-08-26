@@ -16,12 +16,14 @@ import json
 import logging
 import os
 import platform
+import re
 import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, Queue
 
 import ping3
@@ -897,12 +899,48 @@ class SurfGuardApp:
         return False, " | ".join(outputs)
 
     def _teardown_interface_windows(self, iface: str) -> tuple[bool, str]:
+        """Stop and uninstall a WireGuard tunnel service, waiting for removal.
+
+        ``wireguard.exe /uninstalltunnelservice`` is asynchronous: it sends a
+        stop control and marks the service for deletion, then returns before the
+        service is actually gone. Reinstalling the same tunnel name right away
+        makes WireGuard report "Tunnel already installed and running", so we
+        stop the service first (``sc stop`` waits for STOPPED) and then block
+        until the service has been fully deleted.
+        """
         wg_exe = str(_WG_EXE) if (_WG_EXE and _WG_EXE.exists()) else "wireguard"
-        result = self._run_cmd([wg_exe, "/uninstalltunnelservice", iface], timeout=30)
-        if result.returncode == 0:
-            return True, f"wireguard /uninstalltunnelservice {iface}"
-        out = (result.stdout + "\n" + result.stderr).strip()
-        return False, f"wireguard /uninstalltunnelservice {iface}: {out}"
+        service_name = f"WireGuardTunnel${iface}"
+
+        if not self._wg_tunnel_service_exists(iface):
+            return True, "no tunnel service to remove"
+
+        out = ""
+        for attempt in range(2):
+            # `sc stop` is synchronous — it returns once the service is STOPPED.
+            self._run_cmd(["sc", "stop", service_name], timeout=30)
+            uninstall = self._run_cmd([wg_exe, "/uninstalltunnelservice", iface], timeout=30)
+            out = (uninstall.stdout + "\n" + uninstall.stderr).strip()
+            if self._wait_windows_tunnel_gone(iface, 8 if attempt == 0 else 4):
+                return True, out or f"wireguard /uninstalltunnelservice {iface}"
+
+        return False, f"wireguard /uninstalltunnelservice {iface}: {out or 'service still present'}"
+
+    def _wait_windows_tunnel_gone(self, iface: str, timeout_s: float) -> bool:
+        """Block until a WireGuard tunnel service is fully removed.
+
+        ``sc query`` exits non-zero both when the service is gone and when it is
+        only marked for deletion, so we confirm two consecutive failures spaced
+        apart — by then the service control manager has finished the deletion.
+        """
+        service_name = f"WireGuardTunnel${iface}"
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            if self._run_cmd(["sc", "query", service_name], timeout=10).returncode != 0:
+                time.sleep(0.6)
+                if self._run_cmd(["sc", "query", service_name], timeout=10).returncode != 0:
+                    return True
+            time.sleep(0.3)
+        return self._run_cmd(["sc", "query", service_name], timeout=10).returncode != 0
 
     def _startup_sync_vpn_state(self) -> None:
         # Requirement: launch with VPN disconnected, so tear down all WG interfaces when possible.
@@ -1330,27 +1368,37 @@ class SurfGuardApp:
         loc = self.locations[name]
         iface = f"{name}{PROBE_INTERFACE_SUFFIX}"
         allowed_ip = self._derive_probe_allowed_ip(loc)
-        conf = self._generate_runtime_conf(
-            name,
-            interface_name=iface,
-            override_endpoint_ip=endpoint_ip,
-            override_allowed_ips=allowed_ip,
-        )
+        # Use the portable Table=off probe conf (no Address, no routes) plus
+        # PersistentKeepalive=1. The keepalive is what makes WireGuard initiate
+        # a handshake immediately — without it (and with no outbound traffic
+        # matching AllowedIPs) the tunnel never handshakes and
+        # `wg show latest-handshakes` stays at 0, so the probe would always
+        # report "no handshake" even for a perfectly reachable endpoint.
+        conf = self._generate_probe_quick_conf(name, endpoint_ip, allowed_ip, iface)
 
         try:
-            # Ensure stale probe interface is gone first.
-            self._teardown_interface(iface)
+            # WireGuard's /uninstalltunnelservice is asynchronous, so a
+            # still-stopping leftover makes the next /installtunnelservice fail
+            # with "Tunnel already installed and running". Wait for a full
+            # removal before installing the probe tunnel again.
+            removed, detail = self._teardown_interface(iface)
+            if not removed:
+                logging.warning("Probe teardown failed for %s: %s", iface, detail)
+                return False
             ok, out = self._wg_quick_up(conf)
             if not ok:
                 logging.warning("Probe up failed for %s via %s: %s", name, endpoint_ip, out)
                 return False
             if not self._wg_cli_available():
-                # No `wg` CLI (typical on Windows) to read handshake state. The
-                # tunnel service installed successfully, so treat it as a pass
-                # instead of falsely reporting the endpoint as dead — this stops
-                # the startup scan from zeroing otherwise-valid endpoints.
+                # No `wg` CLI to read handshake state (some Windows installs
+                # ship only wireguard.exe). The tunnel service installed
+                # successfully, so treat it as a pass instead of falsely
+                # reporting the endpoint as dead — this stops the startup scan
+                # from zeroing otherwise-valid endpoints.
                 return True
-            return self._wait_for_recent_handshake(iface, loc.public_key, HANDSHAKE_PROBE_WAIT_SECONDS)
+            ok = self._wait_for_recent_handshake(iface, loc.public_key, HANDSHAKE_PROBE_WAIT_SECONDS)
+            logging.info("[PROBE] %s  %s  (%s)", "HANDSHAKE OK " if ok else "no handshake  ", endpoint_ip, iface)
+            return ok
         finally:
             self._wg_quick_down(conf)
             self._teardown_interface(iface)
@@ -1395,6 +1443,10 @@ class SurfGuardApp:
     def _connect_location(self, name: str) -> bool:
         """Connect to a location (assumes privileges and private key are set)."""
         conf = self._generate_runtime_conf(name)
+        # Remove any stale tunnel with this name first so the install cannot
+        # collide with a leftover (WireGuard reports this on Windows as
+        # "tunnel already installed and running").
+        self._teardown_interface(name)
         ok, out = self._wg_quick_up(conf)
         if ok:
             self.active_location = name
@@ -1486,14 +1538,53 @@ class SurfGuardApp:
             return True
         return self._ping_ip(ip, timeout_s)
 
-    def _fast_ping_candidates(self, subnet: str, start_x: int, end_x: int) -> list[tuple[int, float]]:
-        """Return (x, avg_rtt_ms) pairs for responsive hosts, sorted by RTT ascending.
+    def _system_ping(self, ip: str, timeout_s: float = 0.5) -> tuple[bool, float]:
+        """Ping one IP with the OS ping binary. Returns ``(alive, rtt_ms)``.
 
-        Uses icmplib multiping for accurate RTT data; returns empty list if unavailable.
+        Unlike ping3/icmplib this needs no raw sockets and therefore works
+        without admin rights on Windows — it is exactly what a user's manual
+        ``ping`` does, so results match what the user can reproduce by hand.
+
+        Two probes per host are sent so a single dropped ICMP packet (WireGuard
+        endpoints often rate-limit ICMP) does not produce a false negative.
         """
-        if multiping is None:
-            return []
+        if IS_WINDOWS:
+            timeout_ms = max(1, int(round(timeout_s * 1000)))
+            # -n 2: send two echoes, succeed if at least one reply arrives.
+            cmd = ["ping", "-n", "2", "-w", str(timeout_ms), ip]
+        else:
+            cmd = ["ping", "-c", "2", "-W", str(max(1, int(round(timeout_s)))), ip]
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout_s * 2 + 3
+            )
+        except Exception as exc:
+            logging.debug("[PING] system ping %s error: %s", ip, exc)
+            return False, 999.0
 
+        output = (result.stdout or "") + "\n" + (result.stderr or "")
+        if result.returncode != 0:
+            return False, 999.0
+
+        # Prefer the summary "Average = NNms" (Windows) for a stable RTT, then
+        # fall back to a per-reply "time=NNms"/"time<1ms" line.
+        match = re.search(r"average\s*=\s*([0-9.]+)\s*ms", output, re.IGNORECASE)
+        if match:
+            return True, float(match.group(1))
+        match = re.search(r"time[=<]([0-9.]+)\s*ms", output, re.IGNORECASE)
+        if match:
+            return True, float(match.group(1))
+        # A TTL line without a parsed time still means the host answered.
+        if re.search(r"ttl=", output, re.IGNORECASE):
+            return True, 999.0
+        return False, 999.0
+
+    def _system_ping_sweep(self, subnet: str, start_x: int, end_x: int) -> list[tuple[int, float]]:
+        """Batch-ping a subnet range with the OS ping binary in parallel.
+
+        Returns ``(x, rtt_ms)`` pairs for responding hosts. Worker count is
+        bounded to keep the sweep fast without Windows process/port exhaustion.
+        """
         if start_x > end_x:
             return []
 
@@ -1501,30 +1592,71 @@ class SurfGuardApp:
         if not addresses:
             return []
 
-        logging.info("[STEP 1] Multiping %s.%d-%d (%d addresses)...", subnet, start_x, end_x, len(addresses))
-
+        results: list[tuple[int, float]] = []
+        workers = min(64, len(addresses))
         try:
-            hosts = multiping(
-                addresses,
-                count=2,
-                interval=0.1,
-                timeout=0.4,
-                concurrent_tasks=128,
-                privileged=self._is_root(),
-            )
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {executor.submit(self._system_ping, ip, 0.5): ip for ip in addresses}
+                for future in futures:
+                    alive, rtt = future.result()
+                    if alive:
+                        ip = futures[future]
+                        results.append((int(ip.rsplit(".", 1)[1]), rtt))
         except Exception as exc:
-            logging.warning("[STEP 1] Multiping failed for %s.%d-%d: %s", subnet, start_x, end_x, exc)
+            logging.warning("[STEP 1] OS ping sweep failed for %s.%d-%d: %s", subnet, start_x, end_x, exc)
             return []
 
-        results: list[tuple[int, float]] = []
-        for host in hosts:
-            if not host.is_alive:
-                continue
+        results.sort(key=lambda t: t[1])  # lowest RTT first
+        return results
+
+    def _fast_ping_candidates(self, subnet: str, start_x: int, end_x: int) -> list[tuple[int, float]]:
+        """Return (x, avg_rtt_ms) pairs for responsive hosts, sorted by RTT ascending.
+
+        Windows: use the OS ``ping`` command (reliable and admin-free; WireGuard
+        endpoints answer ICMP echo but often not the UDP probes icmplib uses in
+        unprivileged mode, and the app may be running in an interpreter where
+        icmplib is not installed).
+
+        Linux/macOS: prefer icmplib ``multiping`` and fall back to the OS ping
+        when icmplib is unavailable.
+        """
+        if start_x > end_x:
+            return []
+
+        addresses = [f"{subnet}.{x}" for x in range(start_x, end_x + 1)]
+        if not addresses:
+            return []
+
+        if IS_WINDOWS:
+            logging.info("[STEP 1] Ping sweep %s.%d-%d (%d addresses, OS ping)...", subnet, start_x, end_x, len(addresses))
+            results = self._system_ping_sweep(subnet, start_x, end_x)
+        elif multiping is None:
+            logging.info("[STEP 1] Ping sweep %s.%d-%d (%d addresses, OS ping fallback)...", subnet, start_x, end_x, len(addresses))
+            results = self._system_ping_sweep(subnet, start_x, end_x)
+        else:
+            logging.info("[STEP 1] Multiping %s.%d-%d (%d addresses)...", subnet, start_x, end_x, len(addresses))
             try:
-                x = int(host.address.rsplit(".", 1)[1])
-                results.append((x, host.avg_rtt))
-            except (ValueError, IndexError):
-                continue
+                hosts = multiping(
+                    addresses,
+                    count=2,
+                    interval=0.1,
+                    timeout=0.4,
+                    concurrent_tasks=128,
+                    privileged=self._is_root(),
+                )
+            except Exception as exc:
+                logging.warning("[STEP 1] Multiping failed for %s.%d-%d: %s", subnet, start_x, end_x, exc)
+                return []
+            results = []
+            for host in hosts:
+                if not host.is_alive:
+                    continue
+                try:
+                    x = int(host.address.rsplit(".", 1)[1])
+                    results.append((x, host.avg_rtt if host.avg_rtt is not None else 999.0))
+                except (ValueError, IndexError):
+                    continue
+
         results.sort(key=lambda t: t[1])  # lowest RTT first
         logging.info("[STEP 1] Alive IPs (%d): %s", len(results), [f"{subnet}.{x}({rtt:.0f}ms)" for x, rtt in results])
         return results
@@ -1552,17 +1684,31 @@ class SurfGuardApp:
         result = self._run_cmd(["sc", "query", f"WireGuardTunnel${iface}"], timeout=10)
         return result.returncode == 0
 
+    def _wg_cli(self) -> str:
+        """Return the `wg` CLI command, preferring the copy next to wireguard.exe.
+
+        On Windows `wg.exe` ships alongside `wireguard.exe` and is usually added
+        to PATH by the installer, but resolving it explicitly makes handshake
+        verification work even when PATH is trimmed (e.g. in an elevated shell).
+        """
+        if IS_WINDOWS and _WG_EXE and _WG_EXE.exists():
+            wg_exe = _WG_EXE.parent / "wg.exe"
+            if wg_exe.exists():
+                return str(wg_exe)
+        return "wg"
+
     def _wg_cli_available(self) -> bool:
         """True when the `wg` CLI is installed (needed to read handshake state).
 
-        WireGuard for Windows ships only `wireguard.exe`; `wg` (from
-        wireguard-tools) is often absent. In that case _run_cmd returns
-        returncode 127, which we treat as "handshake verification unavailable".
+        WireGuard for Windows normally ships `wireguard.exe` plus `wg.exe`;
+        when `wg.exe` is absent there is no way to read handshake state. In that
+        case _run_cmd returns returncode 127, which we treat as "handshake
+        verification unavailable".
         """
-        return self._run_cmd(["wg", "show", "interfaces"], timeout=5).returncode != 127
+        return self._run_cmd([self._wg_cli(), "show", "interfaces"], timeout=5).returncode != 127
 
     def _latest_handshake_age(self, iface: str, peer_public_key: str) -> int | None:
-        result = self._run_cmd(["wg", "show", iface, "latest-handshakes"], timeout=10)
+        result = self._run_cmd([self._wg_cli(), "show", iface, "latest-handshakes"], timeout=10)
         if result.returncode != 0:
             return None
 
