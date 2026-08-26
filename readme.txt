@@ -80,11 +80,14 @@ INSTALLATION
       .venv\Scripts\activate
       pip install -r requirements.txt
 
-   Note: requirements.txt only contains PyInstaller (optional — needed only to
-   build a standalone binary). The app itself uses only the Python standard
-   library, so pip install has nothing to install for normal use. The two
-   runtime system dependencies (wireguard-tools and python3-tk) must be
-   installed via the system package manager — they cannot be managed by pip.
+   Note: requirements.txt installs the two runtime Python packages the app
+   actually imports — ping3 (ICMP ping) and icmplib (batch ping scanning).
+   PyInstaller is optional and only needed to build a standalone binary.
+   You MUST run `pip install -r requirements.txt` after creating the venv;
+   skipping it makes the app crash on startup with
+   "ModuleNotFoundError: No module named 'ping3'". The two system dependencies
+   (wireguard-tools and python3-tk) still have to be installed via the system
+   package manager — they cannot be managed by pip.
 
 3. Make the launch scripts executable (Linux / macOS only):
 

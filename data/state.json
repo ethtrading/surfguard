@@ -6,13 +6,12 @@
       "last_known_good_x": 127,
       "endpoint_port": 51820,
       "last_scan_at": 1787641913,
-      "last_connect_ok": 1787727878,
+      "last_connect_ok": 1787731965,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
         149
       ],
-      "download_mbps": 2.7741829372983715,
       "conf_subnet": "82.21.166"
     },
     "de-ber": {
@@ -23,11 +22,10 @@
       "last_scan_at": 1787727311,
       "low_x": 0,
       "high_x": 0,
-      "last_connect_ok": 1787727873,
+      "last_connect_ok": 1787731957,
       "working_endpoints": [
         250
       ],
-      "download_mbps": null,
       "conf_subnet": "82.24.28"
     },
     "hk-hkg": {
@@ -35,14 +33,13 @@
       "current_x": 164,
       "last_known_good_x": 164,
       "endpoint_port": 51820,
-      "last_connect_ok": 1787727829,
+      "last_connect_ok": 1787731917,
       "last_scan_at": 1787727139,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
         121
       ],
-      "download_mbps": 1.5451224416233957,
       "conf_subnet": "82.140.188"
     },
     "jp-tok": {
@@ -50,14 +47,13 @@
       "current_x": 128,
       "last_known_good_x": 128,
       "endpoint_port": 51820,
-      "last_connect_ok": 1787727915,
+      "last_connect_ok": 1787731900,
       "last_scan_at": 1787708632,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
         248
       ],
-      "download_mbps": 3.3297095675786563,
       "conf_subnet": "84.46.145"
     },
     "sg-sng": {
@@ -65,14 +61,13 @@
       "current_x": 191,
       "last_known_good_x": 191,
       "endpoint_port": 51820,
-      "last_connect_ok": 1787727845,
-      "last_scan_at": 1787328407,
+      "last_connect_ok": 1787732014,
+      "last_scan_at": 1787731199,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
         22
       ],
-      "download_mbps": 2.4008695145055867,
       "conf_subnet": "168.91.92"
     },
     "th-bkk": {
@@ -93,13 +88,12 @@
       "last_known_good_x": 239,
       "endpoint_port": 51820,
       "last_scan_at": 1787641786,
-      "last_connect_ok": 1787727857,
+      "last_connect_ok": 1787731941,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
         11
       ],
-      "download_mbps": 0.9626417707107534,
       "conf_subnet": "82.21.118"
     },
     "uk-man": {
@@ -107,12 +101,11 @@
       "current_x": 253,
       "last_known_good_x": 253,
       "endpoint_port": 51820,
-      "last_connect_ok": 1787727900,
+      "last_connect_ok": 1787731988,
       "last_scan_at": 1787324992,
       "low_x": 55,
       "high_x": 182,
       "working_endpoints": [],
-      "download_mbps": 1.684309149121315,
       "conf_subnet": "172.102.212"
     },
     "us-hou": {
@@ -134,11 +127,10 @@
       "last_scan_at": 1787727421,
       "low_x": 0,
       "high_x": 0,
-      "last_connect_ok": 1787727888,
+      "last_connect_ok": 1787731981,
       "working_endpoints": [
         18
       ],
-      "download_mbps": 2.459041926234203,
       "conf_subnet": "89.117.40"
     }
   },

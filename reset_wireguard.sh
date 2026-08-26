@@ -19,7 +19,14 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   exec sudo --preserve-env=HOME,PATH "$SCRIPT_PATH" "$@"
 fi
 
-mapfile -t ifaces < <(wg show interfaces 2>/dev/null | tr ' ' '\n' | sed '/^$/d')
+# Bash 3.2 (stock macOS /bin/bash) has no `mapfile`, so populate the array
+# with a plain word-split loop over `wg show interfaces` instead.
+ifaces=()
+for _iface in $(wg show interfaces 2>/dev/null || true); do
+  if [ -n "$_iface" ]; then
+    ifaces+=("$_iface")
+  fi
+done
 
 if [[ ${#ifaces[@]} -eq 0 ]]; then
   echo "No WireGuard interfaces are active."

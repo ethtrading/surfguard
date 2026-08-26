@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover - optional dependency fallback
     multiping = None
 from dataclasses import dataclass
 from pathlib import Path
-from tkinter import BOTH, END, LEFT, RIGHT, TOP, W, X, Button, Entry, Frame, Label, StringVar, Tk, messagebox
+from tkinter import BOTH, END, LEFT, RIGHT, TOP, W, X, Entry, Frame, Label, StringVar, Tk, messagebox, ttk
 
 
 def _resolve_app_dir() -> Path:
@@ -86,6 +86,16 @@ LOCATION_ORDER = [
     "de-ber", "ca-tor", "us-lax", "uk-man",
 ]
 
+# ── Button/state colors ─────────────────────────────────────────────────────
+# One hue per semantic state so the UI reads consistently on every OS, all with
+# white text (each background is ≥ 4.5:1 contrast against #ffffff, WCAG AA).
+BTN_CONNECTED_BG = "#15803d"   # green  — VPN active
+BTN_READY_BG     = "#1d4ed8"   # blue   — endpoint found, ready to connect
+BTN_SCANNING_BG  = "#b45309"   # amber  — endpoint probe in progress
+BTN_NOTFOUND_BG  = "#b91c1c"   # red    — no working endpoint
+BTN_HOVER_BG     = "#7c3aed"   # purple — mouse-over (theme accent)
+BTN_TEXT_FG      = "#ffffff"   # all button text
+
 
 @dataclass
 class LocationConfig:
@@ -130,7 +140,7 @@ class SurfGuardApp:
         self.key_var = StringVar(value=self.private_key)
         self.protection_var = StringVar(value="DISCONNECTED \u2014 UNPROTECTED")
 
-        self.location_buttons: dict[str, Button] = {}
+        self.location_buttons: dict[str, ttk.Button] = {}
         self.location_labels: dict[str, Label] = {}
         self.speed_labels: dict[str, Label] = {}
         self.subnet_entries: dict[str, Entry] = {}
@@ -222,6 +232,12 @@ class SurfGuardApp:
                     if not isinstance(data.get("locations"), dict):
                         data["locations"] = {}
                     data.setdefault("active_location", None)
+                    # Speed results are session-only: drop any persisted
+                    # measurements so the UI starts clean and only shows values
+                    # after a fresh speed test is run in this session.
+                    for loc_state in data["locations"].values():
+                        if isinstance(loc_state, dict):
+                            loc_state.pop("download_mbps", None)
                     return data
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
                 pass
@@ -347,8 +363,8 @@ class SurfGuardApp:
     def _build_ui(self) -> None:
         BG       = "#1e1e2e"
         PANEL    = "#2a2a3e"
-        ACCENT   = "#7c3aed"
-        BTN_FG   = "#ffffff"
+        ACCENT   = BTN_HOVER_BG
+        BTN_FG   = BTN_TEXT_FG
         BTN_BG   = "#3b3b52"
         LBL_FG   = "#cdd6f4"
         HDR_FG   = "#cba6f7"
@@ -359,10 +375,51 @@ class SurfGuardApp:
 
         self.default_button_bg = BTN_BG
 
+        # ── ttk button styles ──────────────────────────────────────────
+        # The `clam` theme is drawn by Tk itself on every OS, so button
+        # background/foreground colors render identically on macOS/Linux/
+        # Windows. (Native aqua buttons ignore `background`, which produced
+        # unreadable white-on-white buttons.)
+        ttk_style = ttk.Style(self.root)
+        ttk_style.theme_use("clam")
+
+        # Generic action buttons (Save, Reload Confs, Scan Now, …).
+        ttk_style.configure(
+            "Action.TButton",
+            background=BTN_BG, foreground=BTN_TEXT_FG,
+            font=("Helvetica", 9), padding=(10, 4),
+            relief="flat", borderwidth=0, focuscolor=BTN_BG,
+        )
+        ttk_style.map(
+            "Action.TButton",
+            background=[("active", BTN_HOVER_BG), ("pressed", BTN_HOVER_BG)],
+            foreground=[("active", BTN_TEXT_FG), ("pressed", BTN_TEXT_FG)],
+        )
+
+        # Location button state styles (one per semantic state).
+        for state_name, bg in (
+            ("Connected", BTN_CONNECTED_BG),
+            ("Ready",     BTN_READY_BG),
+            ("Scanning",  BTN_SCANNING_BG),
+            ("Notfound",  BTN_NOTFOUND_BG),
+        ):
+            style_name = f"{state_name}.Location.TButton"
+            ttk_style.configure(
+                style_name,
+                background=bg, foreground=BTN_TEXT_FG,
+                font=("Helvetica", 9, "bold"),
+                relief="flat", borderwidth=0, focuscolor=bg,
+            )
+            ttk_style.map(
+                style_name,
+                background=[("active", BTN_HOVER_BG)],
+                foreground=[("active", BTN_TEXT_FG)],
+            )
+
         # ── Protection banner (top) ───────────────────────────────────
         self.protection_label = Label(
             self.root, textvariable=self.protection_var, anchor=W,
-            font=("Helvetica", 11, "bold"), bg="#7f1d1d", fg="#ffffff",
+            font=("Helvetica", 11, "bold"), bg=BTN_NOTFOUND_BG, fg=BTN_TEXT_FG,
             padx=10, pady=6,
         )
         self.protection_label.pack(side=TOP, fill=X)
@@ -381,11 +438,9 @@ class SurfGuardApp:
             row = Frame(left, bg=PANEL)
             row.pack(fill=X, pady=3)
 
-            btn = Button(
+            btn = ttk.Button(
                 row, text=name.upper(), width=14,
-                font=("Helvetica", 9, "bold"),
-                bg=BTN_BG, fg=BTN_FG, activebackground=ACCENT,
-                activeforeground=BTN_FG, relief="flat", cursor="hand2",
+                style="Ready.Location.TButton", cursor="hand2",
                 command=lambda n=name: self._toggle_connection(n),
             )
             btn.pack(side=LEFT)
@@ -416,10 +471,8 @@ class SurfGuardApp:
         Entry(key_row, textvariable=self.key_var, show="*", width=35,
               bg=ENTRY_BG, fg=ENTRY_FG, insertbackground=ENTRY_FG,
               relief="flat", font=("Helvetica", 9)).pack(side=LEFT, fill=X, expand=True)
-        Button(key_row, text="Save", command=self._save_key_action,
-               bg=BTN_BG, fg=BTN_FG, activebackground=ACCENT,
-               activeforeground=BTN_FG, relief="flat", font=("Helvetica", 9),
-               cursor="hand2", padx=8).pack(side=LEFT, padx=(6, 0))
+        ttk.Button(key_row, text="Save", command=self._save_key_action,
+                   style="Action.TButton", cursor="hand2").pack(side=LEFT, padx=(6, 0))
 
         # Separator
         Frame(right, bg=SEP_BG, height=1).pack(fill=X, pady=8)
@@ -457,11 +510,9 @@ class SurfGuardApp:
             ("Reload Confs",  self._reload_confs_action),
             ("Scan Now",      self._scan_now_action),
         ):
-            Button(action_row1, text=txt, command=cmd,
-                   bg=BTN_BG, fg=BTN_FG, activebackground=ACCENT,
-                   activeforeground=BTN_FG, relief="flat",
-                   font=("Helvetica", 9), cursor="hand2", padx=10, pady=4,
-                   ).pack(side=LEFT, padx=(0, 6))
+            ttk.Button(action_row1, text=txt, command=cmd,
+                       style="Action.TButton", cursor="hand2",
+                       ).pack(side=LEFT, padx=(0, 6))
 
         # Action buttons — row 2: scan / disconnect
         action_row2 = Frame(right, bg=PANEL)
@@ -471,11 +522,9 @@ class SurfGuardApp:
             ("Check Speed",     self._check_speed_action),
             ("Disconnect All",  self._disconnect_all_action),
         ):
-            Button(action_row2, text=txt, command=cmd,
-                   bg=BTN_BG, fg=BTN_FG, activebackground=ACCENT,
-                   activeforeground=BTN_FG, relief="flat",
-                   font=("Helvetica", 9), cursor="hand2", padx=10, pady=4,
-                   ).pack(side=LEFT, padx=(0, 6))
+            ttk.Button(action_row2, text=txt, command=cmd,
+                       style="Action.TButton", cursor="hand2",
+                       ).pack(side=LEFT, padx=(0, 6))
 
         # Status bar
         status_bar = Label(self.root, textvariable=self.status_var, anchor=W,
@@ -483,24 +532,29 @@ class SurfGuardApp:
                            font=("Helvetica", 9), padx=10, pady=5)
         status_bar.pack(side=TOP, fill=X)
 
+    def _style_location_button(self, btn: ttk.Button, state: str) -> None:
+        """Apply the shared, cross-platform color for a location-button state."""
+        style_name = {
+            "connected": "Connected.Location.TButton",
+            "ready":     "Ready.Location.TButton",
+            "scanning":  "Scanning.Location.TButton",
+            "notfound":  "Notfound.Location.TButton",
+        }[state]
+        btn.configure(style=style_name)
+
     def _refresh_ui(self) -> None:
         if not self._on_main_thread():
             self._schedule_refresh()
             return
         self.refresh_pending = False
-        CONNECTED_BG   = "#1e6b3c"   # dark green
-        DISCONNECTED_BG = "#3b3b52"  # default button
-        SCANNING_BG    = "#4a4a60"   # muted
-        NOTFOUND_BG    = "#5a2a2a"   # dark red
-        BTN_FG         = "#ffffff"
 
         active = self.active_location
         if active and active in self.locations:
             self.protection_var.set(f"VPN CONNECTED \u2014 PROTECTED ({active.upper()})")
-            self.protection_label.configure(bg="#1e6b3c", fg="#ffffff")
+            self.protection_label.configure(bg=BTN_CONNECTED_BG, fg=BTN_TEXT_FG)
         else:
             self.protection_var.set("VPN DISCONNECTED \u2014 UNPROTECTED")
-            self.protection_label.configure(bg="#7f1d1d", fg="#ffffff")
+            self.protection_label.configure(bg=BTN_NOTFOUND_BG, fg=BTN_TEXT_FG)
 
         for name in self._ordered_names():
             loc = self.locations[name]
@@ -510,7 +564,7 @@ class SurfGuardApp:
             if scanning:
                 endpoint = f"{st.get('subnet', '?.?.?')}.?:{loc.endpoint_port}"
                 self.location_labels[name].configure(text=f"  SCANNING...  {endpoint}")
-                self.location_buttons[name].configure(bg=SCANNING_BG, fg=BTN_FG, state="disabled")
+                self._style_location_button(self.location_buttons[name], "scanning")
             elif not self._has_valid_x(st):
                 reason_txt = {"no-ping-replies": "no ping", "no-wg-handshake": "no handshake"}.get(
                     st.get("scan_reason", ""), ""
@@ -519,20 +573,20 @@ class SurfGuardApp:
                 if reason_txt:
                     label += f" [{reason_txt}]"
                 self.location_labels[name].configure(text=label)
-                self.location_buttons[name].configure(bg=NOTFOUND_BG, fg=BTN_FG, state="disabled")
+                self._style_location_button(self.location_buttons[name], "notfound")
             else:
                 current_x = int(st.get('current_x', 0))
                 endpoint = f"{st.get('subnet', '0.0.0')}.{current_x}:{loc.endpoint_port}"
                 if active == name:
                     status_txt = "\u25cf CONNECTED"
-                    btn_bg = CONNECTED_BG
+                    state = "connected"
                 else:
                     status_txt = "\u25cb disconnected"
-                    btn_bg = DISCONNECTED_BG
+                    state = "ready"
                 self.location_labels[name].configure(
                     text=f"  {status_txt}  {endpoint}"
                 )
-                self.location_buttons[name].configure(bg=btn_bg, fg=BTN_FG, state="normal")
+                self._style_location_button(self.location_buttons[name], state)
 
             if "download_mbps" not in st:
                 self.speed_labels[name].configure(text="")
@@ -789,12 +843,16 @@ class SurfGuardApp:
             return []
         prefix = "WireGuardTunnel$"
         names: list[str] = []
+        # The "SERVICE_NAME:" label is localized on non-English Windows, but the
+        # service name itself ("WireGuardTunnel$<name>") is not. Match the prefix
+        # anywhere in the line so enumeration works regardless of UI language.
         for line in result.stdout.splitlines():
             s = line.strip()
-            if s.startswith("SERVICE_NAME:"):
-                svc = s.split(":", 1)[1].strip()
-                if svc.startswith(prefix):
-                    names.append(svc[len(prefix):])
+            idx = s.find(prefix)
+            if idx >= 0:
+                name = s[idx + len(prefix):].strip()
+                if name:
+                    names.append(name)
         return names
 
     def _teardown_interface(self, iface: str) -> tuple[bool, str]:
@@ -820,6 +878,21 @@ class SurfGuardApp:
                 outputs.append(f"{label}: {combined}")
             else:
                 outputs.append(f"{label}: rc={result.returncode}")
+
+        if IS_MAC:
+            # `wg show interfaces` reports the utunN device name, but wg-quick
+            # down requires the config name, so a bare utunN cannot be torn
+            # down via wg-quick. Removing its control socket stops the
+            # userspace wireguard-go daemon, which also removes the utunN
+            # device; drop any <config>.name files that pointed at it too.
+            sock = Path(f"/var/run/wireguard/{iface}.sock")
+            if sock.exists():
+                try:
+                    sock.unlink()
+                    self._remove_stale_name_files(iface)
+                    return True, f"removed {sock}"
+                except OSError as exc:
+                    outputs.append(f"remove {sock}: {exc}")
 
         return False, " | ".join(outputs)
 
@@ -1035,10 +1108,45 @@ class SurfGuardApp:
         """Return just the peer tunnel IP without prefix length."""
         return self._derive_probe_allowed_ip(loc).split("/")[0]
 
+    def _real_wg_interface(self, iface: str) -> str:
+        """Map a wg-quick config/interface name to the real device name.
+
+        On macOS wg-quick runs every tunnel as a ``utunN`` device and records
+        the mapping in ``/var/run/wireguard/<name>.name``; ``wg show <config>``
+        does not work there. On Linux the config name is the device name, so
+        the original name is returned unchanged.
+        """
+        if not IS_MAC:
+            return iface
+        try:
+            name_file = Path(f"/var/run/wireguard/{iface}.name")
+            real = name_file.read_text(encoding="utf-8").strip()
+            if real:
+                return real
+        except OSError:
+            pass
+        return iface
+
+    def _remove_stale_name_files(self, real_iface: str) -> None:
+        """Remove wg-quick ``<config>.name`` mapping files pointing at ``real_iface``."""
+        run_dir = Path("/var/run/wireguard")
+        if not run_dir.is_dir():
+            return
+        try:
+            for name_file in run_dir.glob("*.name"):
+                try:
+                    if name_file.read_text(encoding="utf-8").strip() == real_iface:
+                        name_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
     def _wait_for_recent_handshake(self, iface: str, peer_public_key: str, max_wait_s: int) -> bool:
+        real_iface = self._real_wg_interface(iface)
         deadline = time.time() + max_wait_s
         while time.time() < deadline:
-            age = self._latest_handshake_age(iface, peer_public_key)
+            age = self._latest_handshake_age(real_iface, peer_public_key)
             if age is not None and age <= HANDSHAKE_MAX_AGE_SECONDS:
                 return True
             time.sleep(1)
@@ -1080,7 +1188,12 @@ class SurfGuardApp:
             f"PublicKey = {loc.public_key}\n"
             f"AllowedIPs = {allowed_ip}\n"
             f"Endpoint = {endpoint_ip}:{loc.endpoint_port}\n"
-            "PersistentKeepalive = 15\n"
+            # A short keepalive makes wireguard-go initiate a handshake almost
+            # immediately after the probe interface comes up. Without outbound
+            # traffic (macOS has no SO_BINDTODEVICE equivalent here) a longer
+            # interval could exceed the HANDSHAKE_PROBE_WAIT_SECONDS budget and
+            # produce false "no handshake" results.
+            "PersistentKeepalive = 1\n"
         )
 
         out = GEN_DIR / f"{iface}.conf"
@@ -1182,7 +1295,12 @@ class SurfGuardApp:
             if not ok:
                 logging.warning("Probe wg-quick(Table=off) failed for %s via %s: %s", name, endpoint_ip, out)
                 return False
-            return self._wait_for_recent_handshake(iface, loc.public_key, HANDSHAKE_PROBE_WAIT_SECONDS)
+            result = self._wait_for_recent_handshake(iface, loc.public_key, HANDSHAKE_PROBE_WAIT_SECONDS)
+            logging.info(
+                "[PROBE] %s  %s  (%s)", "HANDSHAKE OK " if result else "no handshake  ",
+                endpoint_ip, self._real_wg_interface(iface),
+            )
+            return result
         finally:
             self._wg_quick_down(conf)
             self._teardown_interface(iface)
@@ -1307,6 +1425,10 @@ class SurfGuardApp:
             messagebox.showinfo("Speed test running", "Wait for the speed test to finish.")
             return
 
+        if name in self.scanning_locations and self.active_location != name:
+            messagebox.showinfo("Scan in progress", "Wait for this location's scan to finish.")
+            return
+
         if not self.private_key:
             messagebox.showerror("Missing key", "private_key.txt is empty")
             return
@@ -1330,6 +1452,10 @@ class SurfGuardApp:
                     "Root required",
                     "WireGuard commands require root. Run app with sudo.\nExample: sudo python3 surfguard.py",
                 )
+            return
+
+        if not self._has_valid_x(self.state["locations"].get(name, {})):
+            messagebox.showinfo("No endpoint", "No working endpoint found yet for this location.")
             return
 
         if self.active_location == name:
@@ -1419,7 +1545,7 @@ class SurfGuardApp:
     def _wg_interface_exists(self, iface: str) -> bool:
         if IS_WINDOWS:
             return self._wg_tunnel_service_exists(iface)
-        return iface in self._list_wg_interfaces()
+        return self._real_wg_interface(iface) in self._list_wg_interfaces()
 
     def _wg_tunnel_service_exists(self, iface: str) -> bool:
         """True when a WireGuard tunnel service named for `iface` exists on Windows."""

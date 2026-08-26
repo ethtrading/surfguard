@@ -44,6 +44,7 @@ else
   echo "Warning: Reset script not found at $RESET_SCRIPT, skipping..."
 fi
 
-# Use 'exec' to hand over control to Python
-python3 "$APP" "$@" & 
-disown
+# Run the app in the foreground so any startup error is visible on the
+# terminal instead of being silently lost (the GUI keeps the terminal
+# attached; press Ctrl+C to quit).
+exec python3 "$APP" "$@"
