@@ -1,0 +1,12 @@
+SurfGuard Setup installs two pieces:
+
+  * SurfGuard, this application's own program and location configs.
+  * WireGuard for Windows, the official unmodified MSI from
+    https://download.wireguard.com/windows-client/
+
+WireGuard is a separate product. Its Windows client is licensed under the
+GNU General Public License version 2.0. SurfGuard does not modify that
+installer. If WireGuard is already installed, this setup leaves it in place.
+
+Your private key is copied into the setup from this build. Do not share
+the setup file if that key is still in it.

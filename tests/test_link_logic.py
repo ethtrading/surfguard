@@ -8,6 +8,7 @@ healthy, and restarting endpoint recovery at the same address every pass.
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -115,11 +116,15 @@ class PackagedLayoutTests(unittest.TestCase):
         class Entry:
             pw_dir = "/home/surf"
 
-        with mock.patch.dict(os.environ, {"PKEXEC_UID": "1000"}, clear=False):
+        # pwd exists only on Unix. A stand-in lets this run on Windows too,
+        # which is where the packaged Windows build executes the tests.
+        fake_pwd = mock.Mock()
+        fake_pwd.getpwuid.return_value = Entry()
+        with mock.patch.dict(os.environ, {"PKEXEC_UID": "1000"}, clear=False), \
+             mock.patch.dict(sys.modules, {"pwd": fake_pwd}):
             os.environ.pop("SURFGUARD_HOME", None)
             os.environ.pop("SUDO_UID", None)
-            with mock.patch.object(surfguard.platform, "system", return_value="Linux"), \
-                 mock.patch("pwd.getpwuid", return_value=Entry()):
+            with mock.patch.object(surfguard.platform, "system", return_value="Linux"):
                 path = surfguard._frozen_data_dir()
         self.assertEqual(path, Path("/home/surf/.local/share/surfguard"))
 
@@ -136,6 +141,20 @@ class PackagedLayoutTests(unittest.TestCase):
              mock.patch.object(surfguard.sys, "frozen", False, create=True):
             text = surfguard._root_required_text()
         self.assertIn("sudo", text)
+
+    def test_packaged_windows_asks_the_user_to_approve_the_prompt(self) -> None:
+        with mock.patch.object(surfguard, "IS_WINDOWS", True), \
+             mock.patch.object(surfguard, "IS_LINUX", False), \
+             mock.patch.object(surfguard.sys, "frozen", True, create=True):
+            text = surfguard._root_required_text()
+        self.assertIn("Yes", text)
+
+    def test_source_windows_still_mentions_the_batch_launcher(self) -> None:
+        with mock.patch.object(surfguard, "IS_WINDOWS", True), \
+             mock.patch.object(surfguard, "IS_LINUX", False), \
+             mock.patch.object(surfguard.sys, "frozen", False, create=True):
+            text = surfguard._root_required_text()
+        self.assertIn("surfguard.bat", text)
 
 
 class RetryDelayTests(unittest.TestCase):
@@ -178,6 +197,32 @@ class ProbeWindowTests(unittest.TestCase):
 
     def test_empty_count(self) -> None:
         self.assertEqual(surfguard.probe_window(10, 0), ([], 10))
+
+
+class WindowsTunnelTests(unittest.TestCase):
+    def test_running_state_is_the_numeric_service_code(self) -> None:
+        output = "        STATE              : 4  RUNNING\n"
+        self.assertTrue(surfguard.windows_service_is_running(output))
+
+    def test_stopped_service_is_not_an_up_interface(self) -> None:
+        output = "        STATE              : 1  STOPPED\n"
+        self.assertFalse(surfguard.windows_service_is_running(output))
+
+    def test_tunnel_names_ignore_service_subkeys(self) -> None:
+        output = "\n".join([
+            r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\WireGuardTunnel$jp-tok",
+            r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\WireGuardTunnel$jp-tok\Parameters",
+            r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\WireGuardTunnel$uk-man",
+            "End of search: 3 match(es) found.",
+        ])
+        self.assertEqual(surfguard.windows_tunnel_names(output), ["jp-tok", "uk-man"])
+
+    def test_ping_summary_reads_the_windows_average(self) -> None:
+        output = "    Minimum = 10ms, Maximum = 12ms, Average = 11ms"
+        self.assertEqual(surfguard._ping_summary_rtt_ms(output), 11.0)
+
+    def test_ping_summary_ignores_an_untranslated_line(self) -> None:
+        self.assertIsNone(surfguard._ping_summary_rtt_ms("reply from host"))
 
 
 if __name__ == "__main__":

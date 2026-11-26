@@ -89,9 +89,19 @@ Linux — install dist/surfguard_2.0.0_amd64.deb. That one file contains the
   install-linux.sh is the older installer. It still works, but it copies this
   folder and downloads Python packages.
 
-Windows — double-click setup.bat once (creates the venv and a Desktop
-  launcher), then double-click surfguard.bat. It asks for Administrator
-  permission. WireGuard for Windows must already be installed.
+Windows — double-click dist\SurfGuard-Setup.exe. That one file contains
+  the app and Python, and it installs WireGuard for Windows when it is not
+  already there. It does not need this folder or pip.
+  Build it on Windows with:
+      powershell -NoProfile -ExecutionPolicy Bypass -File .\build-windows.ps1
+  Opening the installed app asks for Administrator permission, because
+  WireGuard needs it to create the tunnel. Settings and the private key are
+  kept in %LOCALAPPDATA%\SurfGuard, so installing a newer build does not
+  erase them.
+
+  setup.bat is the older installer. It still works, but it uses this folder
+  and downloads Python packages. WireGuard for Windows must already be
+  installed for that path.
 
 A location you leave connected is restored the next time the app starts.
 Disconnect (or Disconnect All) before quitting if you want it to stay down.
@@ -181,7 +191,12 @@ Linux / macOS:
       source .venv/bin/activate
       python3 surfguard.py
 
-Windows:
+Windows (installed app):
+  Double-click SurfGuard. It asks for Administrator permission, then opens.
+  The program files live under "C:\Program Files\SurfGuard". Your key, scan
+  results, and log stay in %LOCALAPPDATA%\SurfGuard.
+
+Windows (this folder):
   Double-click surfguard.bat (it self-elevates to Administrator, activates
   the .venv, and launches surfguard.py). Or manually, from an Administrator
   Command Prompt / PowerShell:
@@ -190,14 +205,8 @@ Windows:
       .venv\Scripts\activate
       python surfguard.py
 
-  Or create a shortcut to surfguard.py, open its Properties, click
-  "Advanced...", and tick "Run as administrator".
-
-  Note: The app manages WireGuard tunnels directly via wireguard.exe, which
-  must be in:
-      C:\Program Files\WireGuard\wireguard.exe
-  If you installed WireGuard to a different path, edit the _WG_EXE constant
-  near the top of surfguard.py.
+  The app manages tunnels with wireguard.exe. It looks in
+  "C:\Program Files\WireGuard\" and then on PATH.
 
 On launch, the app will:
   1. Tear down any active WireGuard interfaces / tunnels.
@@ -371,7 +380,8 @@ Ping behaviour on Windows:
   launcher self-elevates, so this is handled automatically).
 
 Windows launcher:
-  Use surfguard.bat (self-elevating). The launch_surfguard.sh and
+  The installed app asks for Administrator permission itself. From a source
+  checkout, use surfguard.bat (self-elevating). The launch_surfguard.sh and
   reset_wireguard.sh scripts are Linux/macOS only.
 
 
@@ -390,19 +400,19 @@ Connect fails — "Root required" (Linux/macOS):
   Linux, Terminal on macOS). From a source checkout, use ./launch_surfguard.sh.
 
 Connect fails — "Admin required" (Windows):
-  Right-click your terminal or the app shortcut and choose
+  Start SurfGuard again and choose Yes when Windows asks for permission.
+  From a source checkout, right-click surfguard.bat and choose
   "Run as administrator".
 
 Connect fails — wg-quick / wireguard.exe error in status bar:
   Check confs/private_key.txt contains a valid base64 WireGuard private key.
   Check the .conf PublicKey and Endpoint lines are correct.
-  Windows: confirm wireguard.exe is at C:\Program Files\WireGuard\wireguard.exe
-  or update _WG_EXE in surfguard.py.
+  Windows: SurfGuard looks for C:\Program Files\WireGuard\wireguard.exe
+  and for wireguard.exe on PATH.
 
 Windows: "The system cannot find the file specified" on connect:
-  WireGuard for Windows is not installed, or wireguard.exe is not in the
-  expected path. Download from https://www.wireguard.com/install/ and
-  reinstall, or update _WG_EXE near the top of surfguard.py.
+  WireGuard for Windows is not installed. Run SurfGuard-Setup.exe again,
+  or install WireGuard from https://www.wireguard.com/install/.
 
 Windows: tunnel stays active after closing the app:
   Open Task Manager → Services and stop the WireGuard tunnel service manually,

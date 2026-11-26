@@ -18,6 +18,7 @@ import os
 import platform
 import re
 import socket
+import shutil
 import subprocess
 import sys
 import threading
@@ -170,11 +171,6 @@ SPEED_TEST_MAX_SECONDS = 15
 IS_WINDOWS = platform.system().lower() == "windows"
 IS_MAC = platform.system().lower() == "darwin"
 IS_LINUX = platform.system().lower() == "linux"
-# WireGuard for Windows installs wireguard.exe here by default
-_WG_EXE = (
-    Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WireGuard" / "wireguard.exe"
-    if IS_WINDOWS else None
-)
 
 LOCATION_ORDER = [
     "jp-tok", "hk-hkg", "sg-sng", "tw-tai",
@@ -182,12 +178,158 @@ LOCATION_ORDER = [
 ]
 
 
+def windows_service_is_running(query_output: str) -> bool:
+    """True when ``sc query`` reports SERVICE_RUNNING (state 4).
+
+    The numeric state is the same on every Windows language. A stopped tunnel
+    service still exists, and treating that as "up" made an idle service look
+    healthy whenever the open internet answered.
+    """
+    return re.search(r"(?im)^\s*STATE\s*:\s*4\b", query_output) is not None
+
+
+def windows_tunnel_names(registry_output: str) -> list[str]:
+    """Tunnel names from ``reg query ... /f WireGuardTunnel$ /k``.
+
+    Subkeys such as ``WireGuardTunnel$jp-tok\\Parameters`` count as the same
+    tunnel. ``sc query`` is not used here: it stops after a fixed buffer and
+    can omit tunnels on a machine with many services.
+    """
+    prefix = "WireGuardTunnel$"
+    names: list[str] = []
+    for line in registry_output.splitlines():
+        idx = line.rfind(prefix)
+        if idx < 0:
+            continue
+        name = line[idx + len(prefix):].split("\\", 1)[0].strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _ping_summary_rtt_ms(output: str) -> float | None:
+    """Parse an RTT from ``ping`` output. None when the locale's wording differs."""
+    match = re.search(r"average\s*=\s*([0-9.]+)\s*ms", output, re.IGNORECASE)
+    if match:
+        return float(match.group(1))
+    match = re.search(r"time[=<]([0-9.]+)\s*ms", output, re.IGNORECASE)
+    if match:
+        return float(match.group(1))
+    return None
+
+
+def _hidden_run_kwargs() -> dict:
+    """Keep ``ping`` and ``sc`` from opening a console on a windowed build."""
+    if not IS_WINDOWS:
+        return {}
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 0
+    return {
+        "creationflags": subprocess.CREATE_NO_WINDOW,
+        "startupinfo": startup,
+    }
+
+
+def _windows_wireguard_exe() -> Path | None:
+    """Installed ``wireguard.exe``, wherever this Windows machine put it.
+
+    A 32-bit process sees ``ProgramFiles`` as ``Program Files (x86)``, so the
+    64-bit install directory is checked first. The official MSI installs there.
+    """
+    if not IS_WINDOWS:
+        return None
+    candidates: list[Path] = []
+    for env_name, default in (
+        ("ProgramW6432", r"C:\Program Files"),
+        ("ProgramFiles", r"C:\Program Files"),
+        ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+    ):
+        root = os.environ.get(env_name) or default
+        candidates.append(Path(root) / "WireGuard" / "wireguard.exe")
+    resources = _bundle_resource_dir()
+    if resources is not None:
+        candidates.append(resources / "wireguard" / "wireguard.exe")
+    found = shutil.which("wireguard")
+    if found:
+        candidates.append(Path(found))
+    seen: set[str] = set()
+    for path in candidates:
+        key = str(path).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if path.is_file():
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def _windows_tool(name: str) -> str:
+    """Absolute path of ``wireguard.exe`` or ``wg.exe``, or a bare command name."""
+    exe = _windows_wireguard_exe()
+    if exe is None:
+        return "wg" if name in ("wg", "wg.exe") else "wireguard"
+    if name in ("wireguard", "wireguard.exe"):
+        return str(exe)
+    wg = exe.parent / "wg.exe"
+    if wg.is_file():
+        return str(wg)
+    return "wg"
+
+
+def _relaunch_windows_elevated() -> bool:
+    """Ask Windows to start the packaged app as Administrator.
+
+    Returns True when a new elevated process was launched and this process
+    should exit. Cancelling the prompt returns False so the window can explain
+    why the tunnel cannot be changed. The packaged startup check does not prompt.
+    """
+    if not IS_WINDOWS or not getattr(sys, "frozen", False):
+        return False
+    if os.environ.get("SURFGUARD_SELFTEST") == "1":
+        return False
+    try:
+        import ctypes
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return False
+        shell = ctypes.windll.shell32.ShellExecuteW
+        shell.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+        ]
+        shell.restype = ctypes.c_void_p
+        params = subprocess.list2cmdline(sys.argv[1:])
+        rc = shell(
+            None,
+            "runas",
+            sys.executable,
+            params,
+            str(Path(sys.executable).resolve().parent),
+            1,
+        )
+    except Exception:
+        return False
+    return int(rc or 0) > 32
+
+
 def _root_required_text() -> str:
     """How to relaunch so WireGuard is allowed to create a tunnel."""
+    if IS_WINDOWS and getattr(sys, "frozen", False):
+        return (
+            "WireGuard commands require Administrator permission.\n"
+            "Start SurfGuard again and choose Yes when Windows asks."
+        )
     if IS_WINDOWS:
         return (
             "WireGuard commands require Administrator rights.\n"
-            "Right-click the launcher and choose 'Run as administrator'."
+            "Right-click surfguard.bat and choose 'Run as administrator'."
         )
     if IS_LINUX and getattr(sys, "frozen", False):
         return (
@@ -399,6 +541,11 @@ class SurfGuardApp:
         threading.Thread(target=self._periodic_refresh_loop, name="surfguard-refresh", daemon=True).start()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        if IS_WINDOWS and getattr(sys, "frozen", False) and not self._is_root():
+            self.startup_notice = (
+                "Administrator permission was not granted, so SurfGuard cannot change the tunnel. "
+                "Close the app, start it again, and choose Yes."
+            )
         if self.private_key and not self._is_valid_private_key(self.private_key):
             key_notice = "Warning: private_key.txt is not a valid WireGuard key; scans may fail."
             self.startup_notice = (self.startup_notice + " " if self.startup_notice else "") + key_notice
@@ -1129,7 +1276,9 @@ class SurfGuardApp:
         `returncode` keep working on every platform.
         """
         try:
-            return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+            return subprocess.run(
+                cmd, text=True, capture_output=True, timeout=timeout, **_hidden_run_kwargs()
+            )
         except FileNotFoundError:
             return subprocess.CompletedProcess(
                 cmd, 127, stdout="", stderr=f"command not found: {cmd[0]}"
@@ -1151,25 +1300,22 @@ class SurfGuardApp:
         """Enumerate WireGuard tunnel services on Windows.
 
         WireGuard for Windows installs each tunnel as a service named
-        "WireGuardTunnel$<name>". The `wg` CLI is typically absent, so we query
-        the service control manager and strip the prefix to recover tunnel names.
+        ``WireGuardTunnel$<name>``. The names are read from the service
+        registry keys, which stay in English on every display language and
+        are not cut off the way a long ``sc query`` listing is.
         """
-        result = self._run_cmd(["sc", "query", "type=", "service", "state=", "all"], timeout=10)
-        if result.returncode != 0:
+        result = self._run_cmd(
+            [
+                "reg", "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Services",
+                "/f", "WireGuardTunnel$", "/k",
+            ],
+            timeout=15,
+        )
+        # 0: matches. 1: the search ran and found nothing.
+        if result.returncode not in (0, 1):
             return []
-        prefix = "WireGuardTunnel$"
-        names: list[str] = []
-        # The "SERVICE_NAME:" label is localized on non-English Windows, but the
-        # service name itself ("WireGuardTunnel$<name>") is not. Match the prefix
-        # anywhere in the line so enumeration works regardless of UI language.
-        for line in result.stdout.splitlines():
-            s = line.strip()
-            idx = s.find(prefix)
-            if idx >= 0:
-                name = s[idx + len(prefix):].strip()
-                if name:
-                    names.append(name)
-        return names
+        return windows_tunnel_names(result.stdout)
 
     def _drop_stale_mac_mapping(self, iface: str) -> None:
         """Remove a macOS wg-quick name file whose utun is already gone.
@@ -1250,7 +1396,7 @@ class SurfGuardApp:
         stop the service first (``sc stop`` waits for STOPPED) and then block
         until the service has been fully deleted.
         """
-        wg_exe = str(_WG_EXE) if (_WG_EXE and _WG_EXE.exists()) else "wireguard"
+        wg_exe = _windows_tool("wireguard")
         service_name = f"WireGuardTunnel${iface}"
 
         if not self._wg_tunnel_service_exists(iface):
@@ -1448,6 +1594,15 @@ class SurfGuardApp:
         """
         st = self.state["locations"][name]
         subnet = st["subnet"]
+
+        # Without Administrator rights a Windows probe cannot install a tunnel
+        # service. Continuing would treat "no handshake" as "no endpoint" and
+        # wipe the saved address. Leave the saved endpoint alone.
+        if IS_WINDOWS and not self._is_root():
+            logging.info("[%s] %s: skipped (Administrator permission is required)", label, name)
+            self.scanning_locations.discard(name)
+            self._refresh_ui()
+            return True
 
         # Probing the location the user is holding open would start a second
         # session with the same key and kick the live tunnel off the server.
@@ -1784,6 +1939,11 @@ class SurfGuardApp:
         if name not in self.locations:
             return False
         if not self._is_root():
+            if IS_WINDOWS:
+                # A ping is not a WireGuard handshake, and a tunnel service
+                # cannot be installed without Administrator permission.
+                logging.info("[PROBE] %s: skipped, Administrator permission is required", endpoint_ip)
+                return False
             # Graceful fallback when running without privileges.
             return self._ping_ip_confirmed(endpoint_ip)
 
@@ -1842,8 +2002,17 @@ class SurfGuardApp:
     def _wg_quick_up(self, conf_path: Path) -> tuple[bool, str]:
         if IS_WINDOWS:
             # wireguard.exe /installtunnelservice <conf_path>
-            wg_exe = str(_WG_EXE) if (_WG_EXE and _WG_EXE.exists()) else "wireguard"
-            result = self._run_cmd([wg_exe, "/installtunnelservice", str(conf_path)], timeout=30)
+            if _windows_wireguard_exe() is None:
+                return False, (
+                    "WireGuard for Windows is not installed "
+                    "(expected C:\\Program Files\\WireGuard\\wireguard.exe). "
+                    "SurfGuard-Setup.exe installs it, or download it from "
+                    "https://www.wireguard.com/install/."
+                )
+            result = self._run_cmd(
+                [_windows_tool("wireguard"), "/installtunnelservice", str(conf_path)],
+                timeout=30,
+            )
         else:
             result = self._run_cmd(["wg-quick", "up", str(conf_path)], timeout=30)
         ok = result.returncode == 0
@@ -1853,8 +2022,10 @@ class SurfGuardApp:
     def _wg_quick_down(self, conf_path: Path) -> tuple[bool, str]:
         if IS_WINDOWS:
             # Tunnel is identified by name (conf stem), not path
-            wg_exe = str(_WG_EXE) if (_WG_EXE and _WG_EXE.exists()) else "wireguard"
-            result = self._run_cmd([wg_exe, "/uninstalltunnelservice", conf_path.stem], timeout=30)
+            result = self._run_cmd(
+                [_windows_tool("wireguard"), "/uninstalltunnelservice", conf_path.stem],
+                timeout=30,
+            )
         else:
             result = self._run_cmd(["wg-quick", "down", str(conf_path)], timeout=30)
         ok = result.returncode == 0
@@ -2076,28 +2247,23 @@ class SurfGuardApp:
             cmd = ["ping", "-c", "2", "-W", str(max(1, int(round(timeout_s)))), ip]
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=timeout_s * 2 + 3
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s * 2 + 3,
+                **_hidden_run_kwargs(),
             )
         except Exception as exc:
             logging.debug("[PING] system ping %s error: %s", ip, exc)
             return False, 999.0
 
         output = (result.stdout or "") + "\n" + (result.stderr or "")
+        # Windows ping returns 0 when any echo arrives, including on a
+        # non-English system whose summary line is not the word "Average".
         if result.returncode != 0:
             return False, 999.0
-
-        # Prefer the summary "Average = NNms" (Windows) for a stable RTT, then
-        # fall back to a per-reply "time=NNms"/"time<1ms" line.
-        match = re.search(r"average\s*=\s*([0-9.]+)\s*ms", output, re.IGNORECASE)
-        if match:
-            return True, float(match.group(1))
-        match = re.search(r"time[=<]([0-9.]+)\s*ms", output, re.IGNORECASE)
-        if match:
-            return True, float(match.group(1))
-        # A TTL line without a parsed time still means the host answered.
-        if re.search(r"ttl=", output, re.IGNORECASE):
-            return True, 999.0
-        return False, 999.0
+        rtt = _ping_summary_rtt_ms(output)
+        return True, 999.0 if rtt is None else rtt
 
     def _system_ping_sweep(self, subnet: str, start_x: int, end_x: int) -> list[tuple[int, float]]:
         """Batch-ping a subnet range with the OS ping binary in parallel.
@@ -2196,7 +2362,8 @@ class SurfGuardApp:
 
     def _wg_interface_exists(self, iface: str) -> bool:
         if IS_WINDOWS:
-            return self._wg_tunnel_service_exists(iface)
+            result = self._run_cmd(["sc", "query", f"WireGuardTunnel${iface}"], timeout=10)
+            return windows_service_is_running(result.stdout)
         return self._real_wg_interface(iface) in self._list_wg_interfaces()
 
     def _wg_tunnel_service_exists(self, iface: str) -> bool:
@@ -2207,14 +2374,11 @@ class SurfGuardApp:
     def _wg_cli(self) -> str:
         """Return the `wg` CLI command, preferring the copy next to wireguard.exe.
 
-        On Windows `wg.exe` ships alongside `wireguard.exe` and is usually added
-        to PATH by the installer, but resolving it explicitly makes handshake
-        verification work even when PATH is trimmed (e.g. in an elevated shell).
+        On Windows `wg.exe` ships alongside `wireguard.exe`. Resolving that
+        copy makes handshake checks work when an elevated app has a short PATH.
         """
-        if IS_WINDOWS and _WG_EXE and _WG_EXE.exists():
-            wg_exe = _WG_EXE.parent / "wg.exe"
-            if wg_exe.exists():
-                return str(wg_exe)
+        if IS_WINDOWS:
+            return _windows_tool("wg")
         return "wg"
 
     def _wg_cli_available(self) -> bool:
@@ -2704,15 +2868,33 @@ class SurfGuardApp:
         self.root.destroy()
 
 
+def _run_selftest() -> None:
+    """Confirm a packaged build can import Tk and see its data directory.
+
+    The report file is written before printing. A windowed Windows build has
+    no console, and printing first would hide a startup failure.
+    """
+    import tkinter
+    if IS_WINDOWS:
+        tool = f"wireguard={_windows_wireguard_exe() or ''}"
+    else:
+        tool = f"wg-quick={shutil.which('wg-quick')}"
+    text = f"ok tk={tkinter.TkVersion} home={APP_DIR} {tool}\n"
+    report = os.environ.get("SURFGUARD_SELFTEST_FILE", "")
+    if report:
+        Path(report).write_text(text, encoding="utf-8")
+    if sys.stdout is not None:
+        try:
+            print(text, end="")
+        except OSError:
+            pass
+
+
 def main() -> None:
     if os.environ.get("SURFGUARD_SELFTEST") == "1":
-        import shutil
-        import tkinter
-        report = os.environ.get("SURFGUARD_SELFTEST_FILE", "")
-        text = f"ok tk={tkinter.TkVersion} home={APP_DIR} wg-quick={shutil.which('wg-quick')}\n"
-        print(text, end="")
-        if report:
-            Path(report).write_text(text, encoding="utf-8")
+        _run_selftest()
+        return
+    if _relaunch_windows_elevated():
         return
     if not CONFS_DIR.exists():
         raise SystemExit(f"Missing conf directory: {CONFS_DIR}")

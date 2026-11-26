@@ -4,9 +4,6 @@ __pycache__/
 logs/
 *.log
 generated/
-dist/
 build/
-*.pkg
-*.deb
 SurfGuard.spec
 .github_key
