@@ -1,0 +1,10 @@
+SurfGuard
+Copyright 2026 Michael Liu
+
+The wg and wg-quick programs shipped beside the app are from wireguard-tools
+and are licensed under GPL-2.0. A copy of that copyright file is installed
+under /usr/lib/surfguard/licenses/ when the package is built on a machine
+that has wireguard-tools installed.
+
+This package can include the WireGuard configs and private key from the
+checkout it was built from. Do not share the .deb if that key is present.

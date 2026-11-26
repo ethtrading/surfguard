@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=SurfGuard
+Comment=WireGuard manager with automatic reconnect
+Exec=/usr/bin/surfguard
+Icon=surfguard
+Terminal=false
+Categories=Network;
+Keywords=vpn;wireguard;
+StartupNotify=true
+StartupWMClass=SurfGuard

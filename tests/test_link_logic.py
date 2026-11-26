@@ -7,7 +7,10 @@ healthy, and restarting endpoint recovery at the same address every pass.
 
 from __future__ import annotations
 
+import os
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import surfguard
 
@@ -105,6 +108,34 @@ class ClassifyLinkTests(unittest.TestCase):
             ),
             "up",
         )
+
+
+class PackagedLayoutTests(unittest.TestCase):
+    def test_frozen_data_dir_uses_the_user_who_elevated(self) -> None:
+        class Entry:
+            pw_dir = "/home/surf"
+
+        with mock.patch.dict(os.environ, {"PKEXEC_UID": "1000"}, clear=False):
+            os.environ.pop("SURFGUARD_HOME", None)
+            os.environ.pop("SUDO_UID", None)
+            with mock.patch.object(surfguard.platform, "system", return_value="Linux"), \
+                 mock.patch("pwd.getpwuid", return_value=Entry()):
+                path = surfguard._frozen_data_dir()
+        self.assertEqual(path, Path("/home/surf/.local/share/surfguard"))
+
+    def test_packaged_linux_tells_the_user_to_open_the_menu(self) -> None:
+        with mock.patch.object(surfguard, "IS_LINUX", True), \
+             mock.patch.object(surfguard, "IS_WINDOWS", False), \
+             mock.patch.object(surfguard.sys, "frozen", True, create=True):
+            text = surfguard._root_required_text()
+        self.assertIn("application menu", text)
+
+    def test_source_checkout_still_mentions_sudo(self) -> None:
+        with mock.patch.object(surfguard, "IS_LINUX", True), \
+             mock.patch.object(surfguard, "IS_WINDOWS", False), \
+             mock.patch.object(surfguard.sys, "frozen", False, create=True):
+            text = surfguard._root_required_text()
+        self.assertIn("sudo", text)
 
 
 class RetryDelayTests(unittest.TestCase):

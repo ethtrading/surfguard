@@ -47,6 +47,27 @@ def _bundle_resource_dir() -> Path | None:
     return exe_dir
 
 
+def _elevated_user_home() -> Path | None:
+    """Home of the person who launched the app, when this process is root.
+
+    pkexec sets PKEXEC_UID and sudo sets SUDO_UID. A packaged app has to run
+    as root to create the tunnel, but the private key and scan results belong
+    in that person's account, not in /root.
+    """
+    for key in ("PKEXEC_UID", "SUDO_UID"):
+        uid_text = os.environ.get(key, "")
+        if not uid_text or uid_text == "0":
+            continue
+        try:
+            import pwd
+            entry = pwd.getpwuid(int(uid_text))
+        except (ImportError, KeyError, ValueError, OSError):
+            continue
+        if entry.pw_dir:
+            return Path(entry.pw_dir)
+    return None
+
+
 def _frozen_data_dir() -> Path:
     """Writable config/state directory for a packaged app.
 
@@ -58,13 +79,14 @@ def _frozen_data_dir() -> Path:
     override = os.environ.get("SURFGUARD_HOME")
     if override:
         return Path(override)
+    home = _elevated_user_home() or Path.home()
     system = platform.system().lower()
     if system == "darwin":
-        return Path.home() / "Library" / "Application Support" / "SurfGuard"
+        return home / "Library" / "Application Support" / "SurfGuard"
     if system == "windows":
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        base = os.environ.get("LOCALAPPDATA") or str(home)
         return Path(base) / "SurfGuard"
-    return Path.home() / ".local" / "share" / "surfguard"
+    return home / ".local" / "share" / "surfguard"
 
 
 def _seed_bundled_confs(app_dir: Path) -> None:
@@ -160,6 +182,24 @@ LOCATION_ORDER = [
 ]
 
 
+def _root_required_text() -> str:
+    """How to relaunch so WireGuard is allowed to create a tunnel."""
+    if IS_WINDOWS:
+        return (
+            "WireGuard commands require Administrator rights.\n"
+            "Right-click the launcher and choose 'Run as administrator'."
+        )
+    if IS_LINUX and getattr(sys, "frozen", False):
+        return (
+            "WireGuard commands require an administrator password.\n"
+            "Open SurfGuard from the application menu so it can ask for permission."
+        )
+    return (
+        "WireGuard commands require root. Run app with sudo.\n"
+        "Example: sudo python3 surfguard.py"
+    )
+
+
 def _augment_path() -> None:
     """Put Homebrew and other common prefixes on PATH.
 
@@ -173,8 +213,8 @@ def _augment_path() -> None:
         "/usr/local/bin",
         "/usr/local/sbin",
     ]
-    # Packaged builds carry wg, wg-quick, and wireguard-go next to the app
-    # so a machine without Homebrew can still bring a tunnel up.
+    # Packaged builds carry wg and wg-quick next to the app (and wireguard-go
+    # on macOS) so a minimal PATH can still bring a tunnel up.
     resources = _bundle_resource_dir()
     if resources is not None:
         bundled = resources / "wireguard"
@@ -961,17 +1001,7 @@ class SurfGuardApp:
             )
             return
         if not self._is_root():
-            if IS_WINDOWS:
-                messagebox.showwarning(
-                    "Admin required",
-                    "WireGuard commands require Administrator rights.\n"
-                    "Right-click the launcher and choose 'Run as administrator'.",
-                )
-            else:
-                messagebox.showwarning(
-                    "Root required",
-                    "WireGuard commands require root. Run app with sudo.\nExample: sudo python3 surfguard.py",
-                )
+            self._warn_needs_privilege()
             return
 
         if not messagebox.askyesno(
@@ -1085,6 +1115,10 @@ class SurfGuardApp:
             except Exception:
                 return False
         return hasattr(os, "geteuid") and os.geteuid() == 0
+
+    def _warn_needs_privilege(self) -> None:
+        title = "Admin required" if IS_WINDOWS else "Root required"
+        messagebox.showwarning(title, _root_required_text())
 
     def _run_cmd(self, cmd: list[str], timeout: int = 20) -> subprocess.CompletedProcess:
         """Run a command and always return a CompletedProcess.
@@ -1988,17 +2022,7 @@ class SurfGuardApp:
             return
 
         if not self._is_root():
-            if IS_WINDOWS:
-                messagebox.showwarning(
-                    "Admin required",
-                    "WireGuard commands require Administrator rights.\n"
-                    "Right-click the launcher and choose 'Run as administrator'.",
-                )
-            else:
-                messagebox.showwarning(
-                    "Root required",
-                    "WireGuard commands require root. Run app with sudo.\nExample: sudo python3 surfguard.py",
-                )
+            self._warn_needs_privilege()
             return
 
         if not self._has_valid_x(self.state["locations"].get(name, {})):
@@ -2461,16 +2485,7 @@ class SurfGuardApp:
     def _disconnect_all_action(self) -> None:
         """Tear down all active WireGuard interfaces."""
         if not self._is_root():
-            if IS_WINDOWS:
-                messagebox.showwarning(
-                    "Admin required",
-                    "WireGuard commands require Administrator rights.",
-                )
-            else:
-                messagebox.showwarning(
-                    "Root required",
-                    "WireGuard commands require root. Run app with sudo.",
-                )
+            self._warn_needs_privilege()
             return
 
         if not messagebox.askyesno(

@@ -77,10 +77,17 @@ macOS — double-click dist/SurfGuard.pkg. That one file contains the app,
   install-macos.command is the older installer. It still works, but it
   builds a copy out of this folder and downloads Python packages.
 
-Linux — run:  ./install-linux.sh
-  It installs wireguard-tools and python3-tk, copies the app to /opt/surfguard,
-  and adds a SurfGuard entry to the application menu. The menu entry asks for
-  your password via polkit. "sudo surfguard" from a terminal also works.
+Linux — install dist/surfguard_2.0.0_amd64.deb. That one file contains the
+  app. WireGuard and the password prompt are installed with it. It does not
+  need this folder or pip.
+  Build it on Linux with:  ./build-linux-deb.sh
+  Install it with:  sudo apt install ./dist/surfguard_2.0.0_amd64.deb
+  Opening SurfGuard from the application menu asks for your password, because
+  WireGuard needs it to create the tunnel. "sudo surfguard" from a terminal
+  also works.
+
+  install-linux.sh is the older installer. It still works, but it copies this
+  folder and downloads Python packages.
 
 Windows — double-click setup.bat once (creates the venv and a Desktop
   launcher), then double-click surfguard.bat. It asks for Administrator
@@ -379,7 +386,8 @@ Buttons show "IP NOT FOUND" for all locations:
   the endpoints are re-scanned.
 
 Connect fails — "Root required" (Linux/macOS):
-  Launch via ./launch_surfguard.sh (it escalates to sudo automatically).
+  Open the installed app. It asks for your password (the application menu on
+  Linux, Terminal on macOS). From a source checkout, use ./launch_surfguard.sh.
 
 Connect fails — "Admin required" (Windows):
   Right-click your terminal or the app shortcut and choose

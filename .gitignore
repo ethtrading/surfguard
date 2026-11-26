@@ -7,5 +7,6 @@ generated/
 dist/
 build/
 *.pkg
+*.deb
 SurfGuard.spec
 .github_key

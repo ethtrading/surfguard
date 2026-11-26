@@ -1,8 +1,11 @@
 #!/bin/bash
-# SurfGuard Linux installer.
-# Installs the app under /opt/surfguard, a root-owned launcher, a polkit
-# policy, and a desktop entry. Re-running updates the program without
-# replacing an existing private key.
+# SurfGuard Linux source installer.
+# Prefer the one-file package when you have it:
+#   ./build-linux-deb.sh
+#   sudo apt install ./dist/surfguard_*_amd64.deb
+# This script is the checkout installer. It copies the program to
+# /opt/surfguard, creates a virtualenv, and adds a menu entry. Re-running
+# updates the program without replacing an existing private key.
 set -euo pipefail
 
 SOURCE="${BASH_SOURCE[0]}"

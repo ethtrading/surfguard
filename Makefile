@@ -10,7 +10,7 @@ test:
 	$(PYTHON) -m unittest tests.test_link_logic
 
 build-linux:
-	$(PYTHON) -m PyInstaller --onefile --name $(APP) surfguard.py
+	./build-linux-deb.sh
 
 clean:
 	rm -rf build dist __pycache__ *.spec
