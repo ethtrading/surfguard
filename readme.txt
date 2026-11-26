@@ -12,7 +12,9 @@ and reconnects when the VPN drops — without any manual intervention.
 Key features:
   - One-click connect/disconnect per location
   - Startup IP scan: finds the live endpoint for every location on launch
-  - Health monitor: checks VPN every 60 s and auto-recovers if it drops
+  - Connection supervisor: checks the tunnel every 5 s. A drop is brought back
+    on the same endpoint immediately; only a dead endpoint is re-scanned, and
+    the scan continues where it left off instead of retrying the same addresses
   - Periodic refresh: re-verifies endpoints every 30 min in the background
   - Skip-and-retry scanning: a stuck location is deferred and retried at the
     end so it never blocks the other locations
@@ -64,6 +66,31 @@ DIRECTORY LAYOUT
 
 INSTALLATION
 ------------
+Easy install (recommended)
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+macOS — double-click dist/SurfGuard.pkg. That one file contains the app,
+  Python, and WireGuard. It does not need this folder, Homebrew, or pip.
+  Build it on a Mac that already has the tools with:  ./build-macos-pkg.sh
+  Opening the installed app asks for your password in Terminal, because
+  WireGuard needs it to create the tunnel.
+
+  install-macos.command is the older installer. It still works, but it
+  builds a copy out of this folder and downloads Python packages.
+
+Linux — run:  ./install-linux.sh
+  It installs wireguard-tools and python3-tk, copies the app to /opt/surfguard,
+  and adds a SurfGuard entry to the application menu. The menu entry asks for
+  your password via polkit. "sudo surfguard" from a terminal also works.
+
+Windows — double-click setup.bat once (creates the venv and a Desktop
+  launcher), then double-click surfguard.bat. It asks for Administrator
+  permission. WireGuard for Windows must already be installed.
+
+A location you leave connected is restored the next time the app starts.
+Disconnect (or Disconnect All) before quitting if you want it to stay down.
+
+Developer / in-place run
+~~~~~~~~~~~~~~~~~~~~~~~~
 1. Clone or copy this folder to any location on your machine.
 
 2. Create the Python virtual environment and install dependencies:
@@ -253,29 +280,48 @@ Top-level keys:
 Delete or edit this file to reset all scan results.
 
 
-HEALTH MONITOR
---------------
-Every 60 seconds (CHECK_INTERVAL_SECONDS), when a VPN is active, SurfGuard:
-  1. Checks whether the WireGuard interface exists.
-  2. Pings 1.1.1.1 three times with 1 s gaps. If any ping succeeds, the VPN
-     is considered healthy.
-  3. If all three pings fail, SurfGuard runs a quick +16 walk from the current
-     endpoint to find the next live IP, then reconnects if the IP has changed.
-     The recovery is time-bounded (QUICK_SCAN_BUDGET_SECONDS); if it cannot
-     find a new endpoint in time it retries on the next cycle.
+CONNECTION SUPERVISOR
+---------------------
+While a location is selected, SurfGuard keeps trying to hold that tunnel open
+until you disconnect or quit. Checks run every 5 seconds (CHECK_INTERVAL_SECONDS).
 
-This avoids false reconnects caused by brief internet blips.
+A tunnel is healthy only when its WireGuard interface exists, its handshake is
+younger than HANDSHAKE_STALE_SECONDS (75 s), and a TCP connection to one of
+1.1.1.1:443, 8.8.8.8:53, or 9.9.9.9:443 succeeds. Open-internet access with no
+tunnel is not treated as healthy. ICMP is not used for this check, because a
+dropped ping used to tear down a tunnel that was still passing traffic.
+
+Recovery order, every time the link is not healthy:
+  1. If the handshake is only stale, send traffic and wait 2 s. A living
+     tunnel usually handshakes again without a restart.
+  2. Bring the same endpoint back up (wg-quick down/up, or the Windows
+     service equivalent) and wait for a handshake. This is the common case
+     after sleep, a Wi-Fi change, or a crashed wireguard-go, and it finishes
+     in a few seconds.
+  3. If that endpoint will not handshake, probe a few other addresses in the
+     subnet (ICMP responders first). The probe cursor is saved, so the next
+     attempt continues through the subnet instead of starting over at the
+     same octet. Retries back off from 2 s to at most 15 s.
+
+The real tunnel config sets PersistentKeepalive = 25 so NAT mappings and
+handshakes stay warm. Background scans never probe the location you are
+holding open: a second session with the same key would kick the live tunnel
+off the server. They also wait while a reconnect is in progress.
+
+The banner shows PROTECTED, CONNECTING / RECONNECTING, or UNPROTECTED.
+Click the location that is reconnecting to cancel and stay disconnected.
 
 
 CONSTANTS (top of surfguard.py)
 ---------------------------------
-  CHECK_INTERVAL_SECONDS       = 60    Health monitor interval
+  CHECK_INTERVAL_SECONDS       = 5     Connection supervisor interval
+  HANDSHAKE_STALE_SECONDS      = 75    Handshake older than this is dead
   PERIODIC_REFRESH_SECONDS     = 1800  Background IP refresh interval (30 min)
   PING_TARGET                  = "1.1.1.1"
-  HANDSHAKE_PROBE_WAIT_SECONDS = 8     Max wait for a WG handshake per probe
+  HANDSHAKE_PROBE_WAIT_SECONDS = 4     Max wait for a WG handshake per probe
   SCAN_LOCATION_BUDGET_SECONDS = 60    Per-location per-pass scan budget
   SCAN_MAX_ROUNDS              = 3     Retry passes for deferred locations
-  QUICK_SCAN_BUDGET_SECONDS    = 40    Health-monitor quick-recovery budget
+  RECOVERY_PROBES_PER_PASS     = 6     New addresses tried per reconnect pass
   SPEED_TEST_BYTES             = 3145728  Download payload size (3 MB, adjustable)
   SPEED_TEST_MAX_SECONDS       = 15    Cap on a single speed measurement
 

@@ -2,6 +2,14 @@
   SurfGuard — Complete Project Review & Technical Workflow Specification
 ================================================================================
 
+NOTE: The connection supervisor in surfguard.py replaces the old 60-second
+health monitor described in section 10. Health is handshake age plus a TCP
+egress check, not "ping 1.1.1.1 succeeded". A dropped tunnel is brought back
+on the same endpoint first. Subnet recovery walks forward across retries
+instead of restarting at the same address. See readme.txt, CONNECTION SUPERVISOR.
+
+================================================================================
+
 This document is a full technical reconstruction guide for the SurfGuard
 project. It describes what the project does, how every piece works, the exact
 data structures and algorithms used, and the sequence of operations from launch

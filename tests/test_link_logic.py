@@ -1,0 +1,153 @@
+"""Unit tests for the connection supervisor's pure decisions.
+
+These do not touch WireGuard or the GUI. They lock in the two failure modes
+that used to leave SurfGuard disconnected: treating a missing tunnel as
+healthy, and restarting endpoint recovery at the same address every pass.
+"""
+
+from __future__ import annotations
+
+import unittest
+
+import surfguard
+
+
+class ClassifyLinkTests(unittest.TestCase):
+    def test_missing_interface_is_down_even_if_the_open_internet_works(self) -> None:
+        self.assertEqual(
+            surfguard.classify_link(
+                interface_up=False,
+                handshake_age=1,
+                handshake_known=True,
+                egress_ok=True,
+                stale_after=75,
+                egress_failures=0,
+            ),
+            "down",
+        )
+
+    def test_fresh_handshake_and_egress_is_up(self) -> None:
+        self.assertEqual(
+            surfguard.classify_link(
+                interface_up=True,
+                handshake_age=10,
+                handshake_known=True,
+                egress_ok=True,
+                stale_after=75,
+                egress_failures=0,
+            ),
+            "up",
+        )
+
+    def test_stale_handshake_is_not_saved_by_egress(self) -> None:
+        # Egress can succeed on a leaked route. A stale handshake still means
+        # the tunnel itself is not the thing carrying traffic.
+        self.assertEqual(
+            surfguard.classify_link(
+                interface_up=True,
+                handshake_age=200,
+                handshake_known=True,
+                egress_ok=True,
+                stale_after=75,
+                egress_failures=0,
+            ),
+            "stale",
+        )
+
+    def test_unknown_handshake_age_is_stale_when_we_can_read_it(self) -> None:
+        self.assertEqual(
+            surfguard.classify_link(
+                interface_up=True,
+                handshake_age=None,
+                handshake_known=True,
+                egress_ok=True,
+                stale_after=75,
+                egress_failures=0,
+            ),
+            "stale",
+        )
+
+    def test_one_egress_blip_does_not_drop_a_fresh_tunnel(self) -> None:
+        self.assertEqual(
+            surfguard.classify_link(
+                interface_up=True,
+                handshake_age=5,
+                handshake_known=True,
+                egress_ok=False,
+                stale_after=75,
+                egress_failures=1,
+            ),
+            "up",
+        )
+
+    def test_repeated_egress_failure_is_degraded(self) -> None:
+        self.assertEqual(
+            surfguard.classify_link(
+                interface_up=True,
+                handshake_age=5,
+                handshake_known=True,
+                egress_ok=False,
+                stale_after=75,
+                egress_failures=2,
+            ),
+            "degraded",
+        )
+
+    def test_windows_without_wg_cli_trusts_interface_plus_egress(self) -> None:
+        self.assertEqual(
+            surfguard.classify_link(
+                interface_up=True,
+                handshake_age=None,
+                handshake_known=False,
+                egress_ok=True,
+                stale_after=75,
+                egress_failures=0,
+            ),
+            "up",
+        )
+
+
+class RetryDelayTests(unittest.TestCase):
+    def test_backoff_caps_quickly(self) -> None:
+        self.assertEqual(surfguard.retry_delay(1), 2.0)
+        self.assertEqual(surfguard.retry_delay(2), 4.0)
+        self.assertEqual(surfguard.retry_delay(3), 8.0)
+        self.assertEqual(surfguard.retry_delay(4), 15.0)
+        self.assertEqual(surfguard.retry_delay(10), 15.0)
+
+    def test_attempt_below_one_is_treated_as_the_first_retry(self) -> None:
+        self.assertEqual(surfguard.retry_delay(0), 2.0)
+
+
+class ProbeWindowTests(unittest.TestCase):
+    def test_walks_forward_and_remembers_where_to_resume(self) -> None:
+        chosen, cursor = surfguard.probe_window(10, 4)
+        self.assertEqual(chosen, [10, 11, 12, 13])
+        self.assertEqual(cursor, 14)
+
+    def test_wraps_through_the_subnet(self) -> None:
+        chosen, cursor = surfguard.probe_window(254, 4)
+        self.assertEqual(chosen, [254, 255, 2, 3])
+        self.assertEqual(cursor, 4)
+
+    def test_skip_does_not_stall_the_cursor_on_the_same_address(self) -> None:
+        # The address we just failed is skipped, and the next pass must not
+        # start on it again. That restart was the "stuck disconnected" bug.
+        chosen, cursor = surfguard.probe_window(10, 3, skip=10)
+        self.assertEqual(chosen, [11, 12, 13])
+        self.assertNotIn(10, chosen)
+        self.assertEqual(cursor, 14)
+
+    def test_second_pass_continues_instead_of_restarting(self) -> None:
+        first, cursor = surfguard.probe_window(40, 6, skip=40)
+        second, _cursor = surfguard.probe_window(cursor, 6, skip=40)
+        self.assertEqual(first, [41, 42, 43, 44, 45, 46])
+        self.assertEqual(second[0], 47)
+        self.assertTrue(set(first).isdisjoint(second))
+
+    def test_empty_count(self) -> None:
+        self.assertEqual(surfguard.probe_window(10, 0), ([], 10))
+
+
+if __name__ == "__main__":
+    unittest.main()

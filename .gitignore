@@ -4,6 +4,8 @@ __pycache__/
 logs/
 *.log
 generated/
-dist/surfguard
+dist/
 build/
+*.pkg
+SurfGuard.spec
 .github_key

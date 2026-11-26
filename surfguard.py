@@ -3,8 +3,8 @@
 
 Features:
 - Connect/disconnect by location via wg-quick (Linux/macOS) or wireguard.exe (Windows)
-- Monitor VPN health every minute
-- Auto-scan Endpoint x octet when connectivity fails
+- Keep the tunnel up: fast re-up of the last good endpoint, then a cursor that
+  walks the subnet across retries instead of restarting at the same address
 - Periodically refresh endpoint candidates in background
 - Allow manual update of subnet (a.b.c) and private key
 """
@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from queue import Empty, Queue
 
 import ping3
@@ -36,13 +36,67 @@ from pathlib import Path
 from tkinter import BOTH, END, LEFT, RIGHT, TOP, W, X, Entry, Frame, Label, StringVar, Tk, messagebox, ttk
 
 
+def _bundle_resource_dir() -> Path | None:
+    """Resources directory inside a packaged app, if this process is one."""
+    if not getattr(sys, "frozen", False):
+        return None
+    exe_dir = Path(sys.executable).resolve().parent
+    resources = exe_dir.parent / "Resources"
+    if resources.is_dir():
+        return resources
+    return exe_dir
+
+
+def _frozen_data_dir() -> Path:
+    """Writable config/state directory for a packaged app.
+
+    The app bundle itself is not a place to store the private key or scan
+    results: it may be read-only, and replacing the app must not wipe them.
+    Platform is read here directly because this can run while the module is
+    still importing, before the IS_MAC flag exists.
+    """
+    override = os.environ.get("SURFGUARD_HOME")
+    if override:
+        return Path(override)
+    system = platform.system().lower()
+    if system == "darwin":
+        return Path.home() / "Library" / "Application Support" / "SurfGuard"
+    if system == "windows":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        return Path(base) / "SurfGuard"
+    return Path.home() / ".local" / "share" / "surfguard"
+
+
+def _seed_bundled_confs(app_dir: Path) -> None:
+    """Copy factory configs into the data directory the first time."""
+    resources = _bundle_resource_dir()
+    if resources is None:
+        return
+    source = resources / "confs"
+    if not source.is_dir():
+        return
+    dest = app_dir / "confs"
+    dest.mkdir(parents=True, exist_ok=True)
+    for conf in source.glob("*.conf"):
+        target = dest / conf.name
+        if not target.exists():
+            target.write_bytes(conf.read_bytes())
+    key = source / "private_key.txt"
+    target_key = dest / "private_key.txt"
+    if key.is_file() and not target_key.exists():
+        target_key.write_bytes(key.read_bytes())
+        try:
+            os.chmod(target_key, 0o600)
+        except OSError:
+            pass
+
+
 def _resolve_app_dir() -> Path:
     if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        for candidate in (exe_dir, exe_dir.parent):
-            if (candidate / "confs").exists():
-                return candidate
-        return exe_dir
+        app_dir = _frozen_data_dir()
+        app_dir.mkdir(parents=True, exist_ok=True)
+        _seed_bundled_confs(app_dir)
+        return app_dir
     return Path(__file__).resolve().parent
 
 
@@ -54,19 +108,36 @@ STATE_FILE = DATA_DIR / "state.json"
 PRIVATE_KEY_FILE = CONFS_DIR / "private_key.txt"
 LOG_FILE = DATA_DIR / "surfguard.log"
 
-CHECK_INTERVAL_SECONDS = 60
+# Supervisor cadence. The link is re-checked often; a failed restore retries
+# on a short backoff instead of sleeping for a full minute.
+CHECK_INTERVAL_SECONDS = 5
+RETRY_BASE_SECONDS = 2.0
+RETRY_CAP_SECONDS = 15.0
 PERIODIC_REFRESH_SECONDS = 1800
 PING_TARGET = "1.1.1.1"
+# A handshake older than this is treated as dead. Keepalive is 25s, so 75s
+# is about two missed keepalives plus margin — well inside WireGuard's 180s
+# reject-after-time, so we bounce before the session is fully gone.
+HANDSHAKE_STALE_SECONDS = 75
 HANDSHAKE_MAX_AGE_SECONDS = 180
-HANDSHAKE_PROBE_WAIT_SECONDS = 8
+HANDSHAKE_PROBE_WAIT_SECONDS = 4
+CONNECT_HANDSHAKE_WAIT_SECONDS = 5
 PROBE_INTERFACE_SUFFIX = "-probe"
+KEEPALIVE_SECONDS = 25
+# How many new addresses to handshake-probe per recovery pass. The cursor
+# advances, so later passes cover the rest of the subnet.
+RECOVERY_PROBES_PER_PASS = 6
+# TCP connect proves the tunnel actually forwards traffic. ICMP is not used:
+# many endpoints (and some paths) drop ping while HTTPS works, which used to
+# mark a healthy tunnel as dead and tear it down.
+EGRESS_TARGETS = (("1.1.1.1", 443), ("8.8.8.8", 53), ("9.9.9.9", 443))
+EGRESS_TIMEOUT_SECONDS = 1.5
 
 # Scan scheduling: each location is scanned within a bounded per-pass budget.
 # If a location exceeds its budget it is skipped and retried after the other
 # locations, so one stuck location can never block the rest of the list.
 SCAN_LOCATION_BUDGET_SECONDS = 60   # max wall-clock per location per pass
 SCAN_MAX_ROUNDS = 3                 # passes through the deferred queue
-QUICK_SCAN_BUDGET_SECONDS = 40      # budget for health-monitor quick recovery
 
 # Speed test — download payload size (adjustable). 3 MB keeps the test quick
 # while still giving a stable average; raise it for longer/lower-variance runs.
@@ -87,6 +158,100 @@ LOCATION_ORDER = [
     "jp-tok", "hk-hkg", "sg-sng", "tw-tai",
     "de-ber", "ca-tor", "us-lax", "uk-man",
 ]
+
+
+def _augment_path() -> None:
+    """Put Homebrew and other common prefixes on PATH.
+
+    A macOS .app or an elevated launch gets a minimal PATH that does not
+    include /opt/homebrew/bin, so `wg-quick` would otherwise be "not found"
+    even when WireGuard tools are installed.
+    """
+    extras = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+    ]
+    # Packaged builds carry wg, wg-quick, and wireguard-go next to the app
+    # so a machine without Homebrew can still bring a tunnel up.
+    resources = _bundle_resource_dir()
+    if resources is not None:
+        bundled = resources / "wireguard"
+        if bundled.is_dir():
+            extras.insert(0, str(bundled))
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    for extra in reversed(extras):
+        if extra not in parts and os.path.isdir(extra):
+            parts.insert(0, extra)
+    os.environ["PATH"] = os.pathsep.join(parts)
+
+
+_augment_path()
+
+
+def classify_link(
+    *,
+    interface_up: bool,
+    handshake_age: int | None,
+    handshake_known: bool,
+    egress_ok: bool,
+    stale_after: int,
+    egress_failures: int,
+) -> str:
+    """Classify the tunnel as up, stale, degraded, or down.
+
+    Open-internet access is not proof the VPN is up. Callers only pass
+    egress results when the WireGuard interface itself is present, so a
+    tunnel that has disappeared cannot look healthy just because the normal
+    network path still answers.
+    """
+    if not interface_up:
+        return "down"
+    if handshake_known and (handshake_age is None or handshake_age > stale_after):
+        return "stale"
+    if not egress_ok and egress_failures >= 2:
+        return "degraded"
+    return "up"
+
+
+def retry_delay(attempt: int, *, base: float = RETRY_BASE_SECONDS, cap: float = RETRY_CAP_SECONDS) -> float:
+    """Backoff for a failed restore. Caps quickly so a dead link is not left idle."""
+    if attempt < 1:
+        attempt = 1
+    return min(cap, base * (2 ** (attempt - 1)))
+
+
+def probe_window(
+    cursor: int,
+    count: int,
+    *,
+    start: int = 2,
+    end: int = 255,
+    skip: int | None = None,
+) -> tuple[list[int], int]:
+    """Next `count` host octets starting at `cursor`, wrapping through start..end.
+
+    The second value is the cursor the following pass should resume from, so
+    a short budget still walks the whole subnet instead of retrying the same
+    handful of addresses forever.
+    """
+    if count <= 0:
+        return [], cursor
+    span = end - start + 1
+    if span <= 0:
+        return [], cursor
+    if cursor < start or cursor > end:
+        cursor = start
+    chosen: list[int] = []
+    x = cursor
+    seen = 0
+    while len(chosen) < count and seen < span:
+        if skip is None or x != skip:
+            chosen.append(x)
+        x = start if x >= end else x + 1
+        seen += 1
+    return chosen, x
 
 # ── Button/state colors ─────────────────────────────────────────────────────
 # One hue per semantic state so the UI reads consistently on every OS, all with
@@ -126,17 +291,39 @@ class SurfGuardApp:
 
         self.state = self._load_state()
         self.active_location: str | None = None
+        # What the user asked for. Distinct from active_location, which is only
+        # set while a tunnel is actually up. The supervisor keeps retrying
+        # desired_location until the user disconnects or quits.
+        saved_desired = self.state.get("desired_location")
+        if not isinstance(saved_desired, str) or not saved_desired:
+            saved_desired = self.state.get("active_location")
+        self.desired_location: str | None = saved_desired if isinstance(saved_desired, str) and saved_desired else None
+        self.link_phase = "down"
+        self._connect_gen = 0
+        self._egress_failures = 0
+        self._recover_cursors: dict[str, int] = {}
+        self._last_logged_phase: tuple[str, str] | None = None
+        self._last_status: str | None = None
         self.private_key = self._load_private_key()
         self.startup_notice = ""
         self.stop_event = threading.Event()
         # Thread-safety primitives must exist before _load_locations(), which
         # calls _save_state() and therefore _save_state's state_lock.
+        # tunnel_lock is an RLock so a bring-up can call helpers that also
+        # take it (probe, teardown) without deadlocking.
         self.state_lock = threading.RLock()
+        self.tunnel_lock = threading.RLock()
         self.bulk_scan_lock = threading.Lock()
+        self._scan_jobs = 0
+        self._scan_jobs_lock = threading.Lock()
+        self.scan_now_button = None
         self.ui_queue = Queue()
         self.refresh_lock = threading.Lock()
         self.refresh_pending = False
+        self.restore_done = threading.Event()
         self.locations = self._load_locations()
+        if self.desired_location not in self.locations:
+            self.desired_location = None
 
         self.status_var = StringVar(value="Ready")
         self.key_var = StringVar(value=self.private_key)
@@ -153,21 +340,23 @@ class SurfGuardApp:
 
         self._build_ui()
         self.root.after(40, self._drain_ui_queue)
-        self._startup_sync_vpn_state()
 
-        # Mark all locations as scanning and refresh UI before threads start
+        # Mark all locations as scanning and refresh UI before threads start.
+        # The location the user wants connected is owned by the supervisor, so
+        # it is not shown as a blocking scan.
         for name in self._ordered_names():
-            self.scanning_locations.add(name)
+            if name != self.desired_location:
+                self.scanning_locations.add(name)
+        if self.desired_location:
+            self.link_phase = "connecting"
         self._refresh_ui()
 
-        # Launch startup scan for all locations in background
-        threading.Thread(target=self._startup_scan_all, daemon=True).start()
-
-        self.health_thread = threading.Thread(target=self._health_monitor_loop, daemon=True)
-        self.health_thread.start()
-
-        self.refresh_thread = threading.Thread(target=self._periodic_refresh_loop, daemon=True)
-        self.refresh_thread.start()
+        # Restore first, then scan other locations. The scan waits until the
+        # restore attempt has finished so it cannot steal the session.
+        threading.Thread(target=self._initial_restore, name="surfguard-restore", daemon=True).start()
+        threading.Thread(target=self._startup_scan_all, name="surfguard-scan", daemon=True).start()
+        threading.Thread(target=self._connection_supervisor_loop, name="surfguard-link", daemon=True).start()
+        threading.Thread(target=self._periodic_refresh_loop, name="surfguard-refresh", daemon=True).start()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         if self.private_key and not self._is_valid_private_key(self.private_key):
@@ -179,13 +368,21 @@ class SurfGuardApp:
             self._set_status("Running. No connection yet.")
 
     def _setup_logging(self) -> None:
-        # filemode='w' truncates the log on each startup — current session only
+        # Keep recent history across launches so a stuck session can be
+        # diagnosed after a restart. Trim from the front once the file is large.
+        try:
+            if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_500_000:
+                tail = LOG_FILE.read_bytes()[-400_000:]
+                LOG_FILE.write_bytes(tail)
+        except OSError:
+            pass
         logging.basicConfig(
             filename=LOG_FILE,
-            filemode="w",
+            filemode="a",
             level=logging.INFO,
             format="%(asctime)s [%(levelname)s] %(message)s",
         )
+        logging.info("---- session start ----")
 
     def _on_main_thread(self) -> bool:
         return threading.current_thread() is threading.main_thread()
@@ -218,7 +415,11 @@ class SurfGuardApp:
         self._post_ui(self._refresh_ui)
 
     def _set_status(self, text: str) -> None:
-        logging.info(text)
+        # The supervisor repeats "VPN healthy" every few seconds. Log transitions
+        # only, so a real failure is easy to find in the log.
+        if text != self._last_status:
+            logging.info(text)
+            self._last_status = text
         if self._on_main_thread():
             self.status_var.set(text)
         else:
@@ -248,6 +449,7 @@ class SurfGuardApp:
     def _save_state(self) -> None:
         with self.state_lock:
             self.state["active_location"] = self.active_location
+            self.state["desired_location"] = self.desired_location
             STATE_FILE.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
 
     def _load_private_key(self) -> str:
@@ -261,6 +463,11 @@ class SurfGuardApp:
 
     def _save_private_key(self, key: str) -> None:
         PRIVATE_KEY_FILE.write_text(key.strip() + "\n", encoding="utf-8")
+        if not IS_WINDOWS:
+            try:
+                os.chmod(PRIVATE_KEY_FILE, 0o600)
+            except OSError:
+                pass
         self.private_key = key.strip()
 
     @staticmethod
@@ -394,8 +601,16 @@ class SurfGuardApp:
         )
         ttk_style.map(
             "Action.TButton",
-            background=[("active", BTN_HOVER_BG), ("pressed", BTN_HOVER_BG)],
-            foreground=[("active", BTN_TEXT_FG), ("pressed", BTN_TEXT_FG)],
+            background=[
+                ("disabled", BTN_SCANNING_BG),
+                ("active", BTN_HOVER_BG),
+                ("pressed", BTN_HOVER_BG),
+            ],
+            foreground=[
+                ("disabled", BTN_TEXT_FG),
+                ("active", BTN_TEXT_FG),
+                ("pressed", BTN_TEXT_FG),
+            ],
         )
 
         # Location button state styles (one per semantic state).
@@ -512,9 +727,11 @@ class SurfGuardApp:
             ("Reload Confs",  self._reload_confs_action),
             ("Scan Now",      self._scan_now_action),
         ):
-            ttk.Button(action_row1, text=txt, command=cmd,
-                       style="Action.TButton", cursor="hand2",
-                       ).pack(side=LEFT, padx=(0, 6))
+            btn = ttk.Button(action_row1, text=txt, command=cmd,
+                             style="Action.TButton", cursor="hand2")
+            btn.pack(side=LEFT, padx=(0, 6))
+            if txt == "Scan Now":
+                self.scan_now_button = btn
 
         # Action buttons — row 2: scan / disconnect
         action_row2 = Frame(right, bg=PANEL)
@@ -551,9 +768,15 @@ class SurfGuardApp:
         self.refresh_pending = False
 
         active = self.active_location
-        if active and active in self.locations:
+        desired = self.desired_location
+        phase = self.link_phase
+        if phase == "up" and active and active in self.locations:
             self.protection_var.set(f"VPN CONNECTED \u2014 PROTECTED ({active.upper()})")
             self.protection_label.configure(bg=BTN_CONNECTED_BG, fg=BTN_TEXT_FG)
+        elif desired and phase in ("connecting", "reconnecting", "degraded"):
+            label = "CONNECTING" if phase == "connecting" else "RECONNECTING"
+            self.protection_var.set(f"VPN {label} \u2014 {desired.upper()}")
+            self.protection_label.configure(bg=BTN_SCANNING_BG, fg=BTN_TEXT_FG)
         else:
             self.protection_var.set("VPN DISCONNECTED \u2014 UNPROTECTED")
             self.protection_label.configure(bg=BTN_NOTFOUND_BG, fg=BTN_TEXT_FG)
@@ -579,7 +802,10 @@ class SurfGuardApp:
             else:
                 current_x = int(st.get('current_x', 0))
                 endpoint = f"{st.get('subnet', '0.0.0')}.{current_x}:{loc.endpoint_port}"
-                if active == name:
+                if desired == name and phase in ("connecting", "reconnecting", "degraded"):
+                    status_txt = "\u25cf RECONNECTING"
+                    state = "scanning"
+                elif active == name and phase == "up":
                     status_txt = "\u25cf CONNECTED"
                     state = "connected"
                 else:
@@ -638,15 +864,60 @@ class SurfGuardApp:
         else:
             self._set_status("Subnets saved")
 
+    def _apply_scan_button(self, busy: bool) -> None:
+        """Show Scanning… and ignore clicks while a scan owns the button."""
+        if not self._on_main_thread():
+            self._post_ui(self._apply_scan_button, busy)
+            return
+        btn = self.scan_now_button
+        if btn is None:
+            return
+        if busy:
+            btn.configure(text="Scanning...", state="disabled")
+        else:
+            btn.configure(text="Scan Now", state="normal")
+
+    def _try_begin_scan_job(self, detail: str) -> bool:
+        """Claim the single scan slot. False means a scan is already running."""
+        with self._scan_jobs_lock:
+            if self._scan_jobs > 0 or self.speed_testing:
+                return False
+            acquired = self.bulk_scan_lock.acquire(blocking=False)
+            if not acquired:
+                return False
+            self.bulk_scan_lock.release()
+            self._scan_jobs += 1
+        self._apply_scan_button(True)
+        self._set_status(detail)
+        return True
+
+    def _end_scan_job(self) -> None:
+        with self._scan_jobs_lock:
+            self._scan_jobs = max(0, self._scan_jobs - 1)
+            busy = self._scan_jobs > 0
+        self._apply_scan_button(busy)
+
     def _run_scan_async(self, *, verify_last_good: bool, fast: bool, label: str) -> None:
-        """Run a full endpoint scan in a background thread (thread-safe)."""
+        """Run one full endpoint scan. Extra clicks while it runs do not queue another."""
+        if self.speed_testing:
+            self._set_status(f"{label} skipped: speed test in progress.")
+            return
+        if not self._try_begin_scan_job(
+            f"{label} in progress. Each location shows SCANNING until it is done."
+        ):
+            self._set_status("Scan already in progress. Wait until the button says Scan Now again.")
+            return
+
         def _run() -> None:
-            if self.speed_testing:
-                self._set_status(f"{label} skipped: speed test in progress.")
-                return
-            with self.bulk_scan_lock:
-                self._scan_all_locations(verify_last_good=verify_last_good, fast=fast, label=label)
-            self._set_status(f"{label} complete.")
+            try:
+                if self.speed_testing:
+                    self._set_status(f"{label} skipped: speed test in progress.")
+                    return
+                with self.bulk_scan_lock:
+                    self._scan_all_locations(verify_last_good=verify_last_good, fast=fast, label=label)
+                self._set_status(f"{label} complete.")
+            finally:
+                self._end_scan_job()
 
         threading.Thread(target=_run, daemon=True).start()
 
@@ -746,6 +1017,7 @@ class SurfGuardApp:
     def _run_speed_test_all(self) -> None:
         """Disconnect the VPN, measure each location, then reconnect to the fastest."""
         self.speed_testing = True
+        saved_desired = self.desired_location
         try:
             self._disconnect_active()
 
@@ -765,7 +1037,7 @@ class SurfGuardApp:
                     results[name] = None
                     continue
 
-                if not self._internet_ok_confirmed():
+                if not self._egress_ok():
                     self._set_status(f"Speed test: {name} tunnel not working, skipping")
                     self._store_speed(name, None)
                     results[name] = None
@@ -792,7 +1064,15 @@ class SurfGuardApp:
                         f"Speed test complete. Fastest: {fastest} ({measured[fastest]:.1f} Mbps), but reconnect failed."
                     )
             else:
-                self._set_status("Speed test complete. No working location found.")
+                self.desired_location = saved_desired
+                self.active_location = None
+                self.link_phase = "reconnecting" if saved_desired else "down"
+                self._save_state()
+                self._refresh_ui()
+                if saved_desired:
+                    self._set_status(f"Speed test complete. No measurement; restoring {saved_desired}.")
+                else:
+                    self._set_status("Speed test complete. No working location found.")
         finally:
             self.speed_testing = False
             self._refresh_ui()
@@ -857,9 +1137,37 @@ class SurfGuardApp:
                     names.append(name)
         return names
 
+    def _drop_stale_mac_mapping(self, iface: str) -> None:
+        """Remove a macOS wg-quick name file whose utun is already gone.
+
+        A leftover ``/var/run/wireguard/<name>.name`` makes the next
+        ``wg-quick up`` fail with "interface already exists" even though
+        nothing is connected, which is one way the app used to get stuck.
+        """
+        if not IS_MAC:
+            return
+        run_dir = Path("/var/run/wireguard")
+        name_file = run_dir / f"{iface}.name"
+        try:
+            real = name_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if not real or real in self._list_wg_interfaces():
+            return
+        try:
+            name_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            (run_dir / f"{real}.sock").unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def _teardown_interface(self, iface: str) -> tuple[bool, str]:
         if IS_WINDOWS:
             return self._teardown_interface_windows(iface)
+
+        self._drop_stale_mac_mapping(iface)
 
         attempts: list[tuple[list[str], str]] = []
         generated_conf = GEN_DIR / f"{iface}.conf"
@@ -943,45 +1251,90 @@ class SurfGuardApp:
         return self._run_cmd(["sc", "query", service_name], timeout=10).returncode != 0
 
     def _startup_sync_vpn_state(self) -> None:
-        # Requirement: launch with VPN disconnected, so tear down all WG interfaces when possible.
+        """Adopt a healthy tunnel for the saved location, otherwise clear leftovers.
+
+        A tunnel that is already up and passing traffic is kept. Anything else
+        (stale utun, probe interface, a tunnel for a location the user did not
+        ask for) is torn down so the route table is clean before we reconnect.
+        """
+        keep: str | None = None
+        if self.desired_location and self.desired_location in self.locations:
+            if self._assess_link(self.desired_location) == "up":
+                keep = self.desired_location
+                self.active_location = keep
+                self.link_phase = "up"
+                self._egress_failures = 0
+                self._set_status(f"Restored existing tunnel for {keep}.")
+                self._save_state()
+
         interfaces = self._list_wg_interfaces()
         if not interfaces:
-            self.active_location = None
+            if not keep:
+                self.active_location = None
             return
 
         if not self._is_root():
-            self.active_location = None
+            if not keep:
+                self.active_location = None
             if IS_WINDOWS:
-                self.startup_notice = (
-                    "Detected active WireGuard tunnel(s) but cannot disconnect without admin rights. "
-                    "Run as Administrator to auto-disconnect on startup."
+                self._set_status(
+                    "A WireGuard tunnel is still up and this process is not Administrator, "
+                    "so it was left alone."
                 )
             else:
-                self.startup_notice = (
-                    "Detected active WireGuard interface(s) but cannot disconnect without root. "
-                    "Run with sudo to auto-disconnect on startup."
+                self._set_status(
+                    "A WireGuard tunnel is still up and this process is not root, so it was left alone."
                 )
             return
 
+        keep_real = self._real_wg_interface(keep) if keep else None
         failed: list[str] = []
         for iface in interfaces:
+            if keep and iface in (keep, keep_real):
+                continue
             ok, detail = self._teardown_interface(iface)
             if not ok:
                 failed.append(f"{iface} ({detail})")
 
-        self.active_location = None
+        if not keep:
+            self.active_location = None
         if failed:
-            self.startup_notice = f"Startup disconnect incomplete. Failed: {', '.join(failed)}"
-        else:
-            self.startup_notice = "Startup: disconnected all active WireGuard interfaces."
+            self._set_status(f"Startup cleanup incomplete. Failed: {', '.join(failed)}")
+        elif not keep:
+            self._set_status("Startup: cleared leftover WireGuard interfaces.")
         self._save_state()
+
+    def _initial_restore(self) -> None:
+        """Clean leftover tunnels, then bring the saved location back immediately."""
+        try:
+            self._startup_sync_vpn_state()
+            if self.desired_location and self.link_phase != "up":
+                self.link_phase = "connecting"
+                self._refresh_ui()
+                self._set_status(f"Restoring {self.desired_location}...")
+                if not self._bring_up(self.desired_location):
+                    if self.desired_location:
+                        self.link_phase = "reconnecting"
+                        self._refresh_ui()
+        except Exception:
+            logging.exception("Initial restore failed")
+        finally:
+            self.restore_done.set()
 
     def _startup_scan_all(self) -> None:
         """Verify last-known endpoints and scan any that fail, in the background."""
-        self._set_status("Startup: verifying endpoints...")
-        with self.bulk_scan_lock:
-            self._scan_all_locations(verify_last_good=True, fast=True, label="Startup")
-        self._set_status("Startup scan complete.")
+        # Wait until the first restore attempt has the tunnel lock to itself.
+        self.restore_done.wait()
+        if not self._try_begin_scan_job(
+            "Startup scan in progress. Each location shows SCANNING until it is done."
+        ):
+            return
+        try:
+            with self.bulk_scan_lock:
+                self._scan_all_locations(verify_last_good=True, fast=True, label="Startup")
+            self._set_status("Startup scan complete.")
+        finally:
+            self._end_scan_job()
 
     def _scan_all_locations(self, *, verify_last_good: bool, fast: bool, label: str) -> None:
         """Scan every location using a deferred queue.
@@ -1003,6 +1356,24 @@ class SurfGuardApp:
             rounds += 1
             deferred: list[str] = []
             for name in pending:
+                if self.stop_event.is_set():
+                    break
+                # A background probe holds the tunnel lock for several seconds.
+                # While the user's tunnel is down, let the supervisor use that
+                # lock instead of delaying the reconnect behind an unrelated scan.
+                waiting_for_link = False
+                while (
+                    self.desired_location
+                    and self.link_phase != "up"
+                    and not self.speed_testing
+                    and not self.stop_event.is_set()
+                ):
+                    if not waiting_for_link:
+                        self._set_status(
+                            f"{label}: waiting for {self.desired_location} to reconnect, then the scan continues."
+                        )
+                        waiting_for_link = True
+                    self.stop_event.wait(0.5)
                 if self.stop_event.is_set():
                     break
                 deadline = time.time() + SCAN_LOCATION_BUDGET_SECONDS
@@ -1043,6 +1414,14 @@ class SurfGuardApp:
         """
         st = self.state["locations"][name]
         subnet = st["subnet"]
+
+        # Probing the location the user is holding open would start a second
+        # session with the same key and kick the live tunnel off the server.
+        if name == self.desired_location:
+            logging.info("[%s] %s: skipped (connection supervisor owns this location)", label, name)
+            self.scanning_locations.discard(name)
+            self._refresh_ui()
+            return True
 
         # 1) Cheap re-verify of the last-known-good endpoint.
         if verify_last_good:
@@ -1125,6 +1504,7 @@ class SurfGuardApp:
             f"PublicKey = {loc.public_key}\n"
             f"AllowedIPs = {allowed_ips}\n"
             f"Endpoint = {endpoint_ip}:{loc.endpoint_port}\n"
+            f"PersistentKeepalive = {KEEPALIVE_SECONDS}\n"
         )
 
         out = GEN_DIR / f"{iface}.conf"
@@ -1180,14 +1560,22 @@ class SurfGuardApp:
         except OSError:
             pass
 
-    def _wait_for_recent_handshake(self, iface: str, peer_public_key: str, max_wait_s: int) -> bool:
+    def _wait_for_recent_handshake(
+        self,
+        iface: str,
+        peer_public_key: str,
+        max_wait_s: float,
+        cancel=None,
+    ) -> bool:
         real_iface = self._real_wg_interface(iface)
-        deadline = time.time() + max_wait_s
-        while time.time() < deadline:
+        deadline = time.monotonic() + max_wait_s
+        while time.monotonic() < deadline:
+            if self.stop_event.is_set() or (cancel is not None and cancel()):
+                return False
             age = self._latest_handshake_age(real_iface, peer_public_key)
             if age is not None and age <= HANDSHAKE_MAX_AGE_SECONDS:
                 return True
-            time.sleep(1)
+            time.sleep(0.4)
         return False
 
     def _generate_probe_wg_conf(self, name: str, endpoint_ip: str, allowed_ip: str, iface: str) -> Path:
@@ -1348,6 +1736,16 @@ class SurfGuardApp:
                 pass
 
     def _probe_endpoint_with_test_tunnel(self, name: str, endpoint_ip: str) -> bool:
+        """Handshake probe on an isolated interface. One tunnel operation at a time."""
+        if not self.tunnel_lock.acquire(timeout=60):
+            logging.warning("[PROBE] %s: skipped, another tunnel operation is in progress", endpoint_ip)
+            return False
+        try:
+            return self._probe_endpoint_impl(name, endpoint_ip)
+        finally:
+            self.tunnel_lock.release()
+
+    def _probe_endpoint_impl(self, name: str, endpoint_ip: str) -> bool:
         """Handshake probe on isolated interface without touching active tunnel."""
         if name not in self.locations:
             return False
@@ -1430,55 +1828,152 @@ class SurfGuardApp:
         return ok, out
 
     def _disconnect_active(self) -> None:
-        if not self.active_location:
+        """Tear down whatever is up. Does not clear desired_location."""
+        name = self.active_location
+        if not name:
             return
+        with self.tunnel_lock:
+            ok, out = self._teardown_interface(name)
+            if not ok:
+                self._set_status(f"Disconnect failed for {name}: {out}")
+            else:
+                self._set_status(f"Disconnected {name}")
+                if self.active_location == name:
+                    self.active_location = None
+            self._save_state()
+            self._refresh_ui()
 
-        ok, out = self._teardown_interface(self.active_location)
-        if not ok:
-            self._set_status(f"Disconnect failed for {self.active_location}: {out}")
-        else:
-            self._set_status(f"Disconnected {self.active_location}")
+    def _user_connect(self, name: str) -> None:
+        """User asked for `name`. Remember it and bring that tunnel up."""
+        with self.tunnel_lock:
+            self._connect_gen += 1
+            previous = self.active_location
+            self.desired_location = name
+            self.link_phase = "connecting"
+            self._egress_failures = 0
+            if previous and previous != name:
+                self._teardown_interface(previous)
+                self.active_location = None
+            self._save_state()
+        self._refresh_ui()
+        self._set_status(f"Connecting {name}...")
+        if self._bring_up(name):
+            return
+        if self.desired_location == name:
+            self.link_phase = "reconnecting"
+            self._refresh_ui()
+            self._set_status(f"{name}: not up yet, retrying automatically")
+
+    def _user_disconnect(self) -> None:
+        """User asked to stop. The supervisor will not bring the tunnel back."""
+        with self.tunnel_lock:
+            self._connect_gen += 1
+            name = self.active_location or self.desired_location
+            self.desired_location = None
             self.active_location = None
+            self.link_phase = "down"
+            self._egress_failures = 0
+            detail = ""
+            ok = True
+            if name:
+                ok, detail = self._teardown_interface(name)
+            self._save_state()
+        self._refresh_ui()
+        if name and not ok:
+            self._set_status(f"Disconnect failed for {name}: {detail}")
+        else:
+            self._set_status("Disconnected")
 
-    def _connect_location(self, name: str) -> bool:
-        """Connect to a location (assumes privileges and private key are set)."""
-        conf = self._generate_runtime_conf(name)
-        # Remove any stale tunnel with this name first so the install cannot
-        # collide with a leftover (WireGuard reports this on Windows as
-        # "tunnel already installed and running").
-        self._teardown_interface(name)
-        ok, out = self._wg_quick_up(conf)
-        if ok:
+    def _bring_up(self, name: str, *, require_desired: bool = True) -> bool:
+        """Install the tunnel for `name` on its current endpoint and confirm it.
+
+        Returns True only when the handshake is up and traffic flows. A failed
+        attempt leaves the interface down so the next retry starts clean, which
+        avoids the macOS failure mode where a half-removed utun keeps `wg-quick
+        up` from ever succeeding again.
+        """
+        if name not in self.locations:
+            return False
+        if not self._has_valid_x(self.state["locations"].get(name, {})):
+            self._set_status(f"{name}: no endpoint to connect to")
+            return False
+
+        with self.tunnel_lock:
+            gen = self._connect_gen
+            if require_desired and self.desired_location != name:
+                return False
+            conf = self._generate_runtime_conf(name)
+            self._teardown_interface(name)
+            if require_desired and (self._connect_gen != gen or self.desired_location != name):
+                return False
+            ok, out = self._wg_quick_up(conf)
+            if not ok:
+                self.active_location = None
+                self._set_status(f"Connect failed for {name}: {out}")
+                self._save_state()
+                self._refresh_ui()
+                return False
+
+            loc = self.locations[name]
+
+            def _cancelled() -> bool:
+                if not require_desired:
+                    return self.stop_event.is_set()
+                return self._connect_gen != gen or self.desired_location != name
+
+            handshook = True
+            if self._handshake_known():
+                handshook = self._wait_for_recent_handshake(
+                    name,
+                    loc.public_key,
+                    CONNECT_HANDSHAKE_WAIT_SECONDS,
+                    cancel=_cancelled,
+                )
+            if _cancelled():
+                self._teardown_interface(name)
+                if self.active_location == name:
+                    self.active_location = None
+                self._save_state()
+                self._refresh_ui()
+                return False
+            if not handshook:
+                self._teardown_interface(name)
+                self.active_location = None
+                self._set_status(f"{name}: tunnel started but no handshake")
+                self._save_state()
+                self._refresh_ui()
+                return False
+
             self.active_location = name
             self.state["locations"][name]["last_connect_ok"] = int(time.time())
-            self._set_status(f"Connected {name} — verifying tunnel...")
-            self._verify_connection_async(name)
-        else:
-            self._set_status(f"Connect failed for {name}: {out}")
-        self._refresh_ui()
-        self._save_state()
-        return ok
-
-    def _verify_connection_async(self, name: str) -> None:
-        """Confirm internet actually flows through the tunnel shortly after connect."""
-        def _run() -> None:
-            time.sleep(1)
-            if self.active_location != name:
-                return
-            if self._internet_ok_confirmed():
-                self._set_status(f"Connected {name} — verified")
+            egress = self._egress_ok()
+            if not egress:
+                # One slow reply is common right after the handshake. A second
+                # failure means this endpoint is up but not forwarding.
+                time.sleep(0.8)
+                egress = self._egress_ok()
+            if egress:
+                self._egress_failures = 0
+                self.link_phase = "up"
+                self._set_status(f"Connected {name}")
             else:
-                self._set_status(f"Connected {name} but no internet yet; will auto-recover")
+                self._egress_failures = max(self._egress_failures, 1)
+                self.link_phase = "degraded"
+                self._set_status(f"Connected {name}, waiting for traffic")
+            self._save_state()
+            self._refresh_ui()
+            return egress
 
-        threading.Thread(target=_run, daemon=True).start()
+    def _connect_location(self, name: str) -> bool:
+        """Connect to a location. Used by the speed test; the supervisor is paused."""
+        self.desired_location = name
+        self.link_phase = "connecting"
+        self._refresh_ui()
+        return self._bring_up(name, require_desired=True)
 
     def _toggle_connection(self, name: str) -> None:
         if self.speed_testing:
             messagebox.showinfo("Speed test running", "Wait for the speed test to finish.")
-            return
-
-        if name in self.scanning_locations and self.active_location != name:
-            messagebox.showinfo("Scan in progress", "Wait for this location's scan to finish.")
             return
 
         if not self.private_key:
@@ -1510,20 +2005,16 @@ class SurfGuardApp:
             messagebox.showinfo("No endpoint", "No working endpoint found yet for this location.")
             return
 
-        if self.active_location == name:
-            self._disconnect_active()
-            self._refresh_ui()
-            self._save_state()
+        # Clicking the location we are trying to hold open cancels it, including
+        # while a reconnect is still in progress. Switching locations is handled
+        # inside _user_connect so the supervisor cannot race the teardown.
+        if self.desired_location == name:
+            threading.Thread(target=self._user_disconnect, name="surfguard-disconnect", daemon=True).start()
             return
 
-        if self.active_location:
-            self._disconnect_active()
-
-        if not self._connect_location(name):
-            messagebox.showerror(
-                "Connect failed",
-                f"Could not connect to {name}. See the status bar / log for details.",
-            )
+        threading.Thread(
+            target=self._user_connect, args=(name,), name="surfguard-connect", daemon=True
+        ).start()
 
     def _ping_ip(self, ip: str, timeout_s: float = 0.5) -> bool:
         try:
@@ -1552,6 +2043,11 @@ class SurfGuardApp:
             timeout_ms = max(1, int(round(timeout_s * 1000)))
             # -n 2: send two echoes, succeed if at least one reply arrives.
             cmd = ["ping", "-n", "2", "-w", str(timeout_ms), ip]
+        elif IS_MAC:
+            # macOS ping -W is milliseconds. Linux ping -W is seconds.
+            # Passing "1" on macOS waits 1ms and reports every host as dead.
+            wait_ms = max(100, int(round(timeout_s * 1000)))
+            cmd = ["ping", "-c", "2", "-W", str(wait_ms), ip]
         else:
             cmd = ["ping", "-c", "2", "-W", str(max(1, int(round(timeout_s)))), ip]
         try:
@@ -1729,21 +2225,108 @@ class SurfGuardApp:
 
         return None
 
-    def _vpn_healthy(self, name: str) -> tuple[bool, str]:
+    def _handshake_known(self) -> bool:
+        """True when we can read handshake timestamps from the wg CLI."""
+        return self._wg_cli_available()
+
+    def _egress_ok(self, timeout: float = EGRESS_TIMEOUT_SECONDS) -> bool:
+        """True when any well-known host accepts a TCP connection.
+
+        Run in parallel so a blackholed tunnel costs one timeout, not three.
+        ICMP is intentionally not used: a dropped ping used to tear down a
+        tunnel that was still passing HTTPS.
+        """
+        def _try(host: str, port: int) -> bool:
+            try:
+                with socket.create_connection((host, port), timeout=timeout):
+                    return True
+            except OSError:
+                return False
+
+        pool = ThreadPoolExecutor(max_workers=len(EGRESS_TARGETS))
+        futures = [pool.submit(_try, host, port) for host, port in EGRESS_TARGETS]
+        try:
+            pending = set(futures)
+            while pending:
+                done, pending = wait(pending, timeout=timeout + 0.4, return_when=FIRST_COMPLETED)
+                if not done:
+                    return False
+                for fut in done:
+                    try:
+                        if fut.result():
+                            return True
+                    except Exception:
+                        continue
+            return False
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    def _remember_phase(self, name: str, phase: str, age: int | None) -> str:
+        token = (name, phase)
+        if token != self._last_logged_phase:
+            logging.info("[LINK] %s -> %s (handshake_age=%s)", name, phase, age)
+            self._last_logged_phase = token
+        return phase
+
+    def _assess_link(self, name: str) -> str:
+        """Return up, stale, degraded, or down for the tunnel `name`.
+
+        The interface has to exist before egress is even checked. A missing
+        tunnel plus a working normal network used to be reported as healthy,
+        so the app never reconnected.
+        """
         if name not in self.locations:
-            return False, "unknown location"
+            return "down"
+        interface_up = self._wg_interface_exists(name)
+        if not interface_up:
+            self._egress_failures = 0
+            return self._remember_phase(name, "down", None)
 
-        # On Windows the `wg` CLI is often absent, but we can still verify the
-        # tunnel service via the service control manager.
-        if IS_WINDOWS or self._wg_cli_available():
-            if not self._wg_interface_exists(name):
-                return False, "interface missing"
+        known = self._handshake_known()
+        age: int | None = None
+        if known:
+            age = self._latest_handshake_age(
+                self._real_wg_interface(name), self.locations[name].public_key
+            )
+            if age is None or age > HANDSHAKE_STALE_SECONDS:
+                self._egress_failures = 0
+                return self._remember_phase(name, "stale", age)
 
-        # Internet working means VPN is healthy — don't disconnect for stale handshake alone
-        if self._internet_ok_confirmed():
-            return True, "ok"
+        egress = self._egress_ok()
+        if egress:
+            self._egress_failures = 0
+            failures = 0
+        else:
+            self._egress_failures += 1
+            failures = self._egress_failures
+        phase = classify_link(
+            interface_up=True,
+            handshake_age=age,
+            handshake_known=known,
+            egress_ok=egress,
+            stale_after=HANDSHAKE_STALE_SECONDS,
+            egress_failures=failures,
+        )
+        return self._remember_phase(name, phase, age)
 
-        return False, "internet ping failed"
+    def _interruptible_wait(self, seconds: float) -> bool:
+        """Wait up to `seconds`. Return True if the app is closing.
+
+        Returns early when the user disconnects, so a backoff cannot keep a
+        tunnel the user just turned off from being torn down for 15 seconds.
+        The wait itself uses the monotonic clock via Event.wait, so a Mac
+        sleep freezes it and the next check runs within one interval of wake.
+        """
+        end = time.monotonic() + seconds
+        while not self.stop_event.is_set():
+            if self.desired_location is None:
+                return False
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return False
+            if self.stop_event.wait(min(0.4, remaining)):
+                return True
+        return True
 
     def _ping_ip_edge_failed(self, ip: str) -> bool:
         """Confirm that ip is truly unreachable: 3 attempts with 0.3s gaps.
@@ -1833,44 +2416,6 @@ class SurfGuardApp:
         self._set_status(f"Best: {subnet}.{best_x} ({len(working_ranked)} working found)")
         return best_x, True
 
-    def _find_next_x(
-        self, name: str, subnet: str, current_x: int, *, deadline: float | None = None
-    ) -> tuple[int | None, bool]:
-        """Quick scan: multiping a small window, then WG-probe candidates."""
-        if not (2 <= current_x <= 255):
-            return None, True
-
-        window_end = min(255, current_x + 16)
-        scan_range = list(range(current_x, window_end + 1))
-
-        logging.info("[QUICK] %s: ping window %s.%d-%d...", name, subnet, current_x, window_end)
-        self._set_status(f"[Quick Step 1] Multiping {subnet}.{current_x}-{window_end}...")
-        alive = {x for x, _ in self._fast_ping_candidates(subnet, current_x, window_end)}
-
-        if not alive:
-            logging.info("[QUICK] No ping replies in window — probing all %d IPs.", len(scan_range))
-            candidates = scan_range
-        else:
-            # Ping-repliers first, then the rest of the window as fallback so a
-            # WireGuard endpoint that drops ICMP is still probed.
-            alive_candidates = [x for x in scan_range if x in alive]
-            fallback = [x for x in scan_range if x not in alive]
-            candidates = alive_candidates + fallback
-            logging.info("[QUICK] Candidates: %s (then %d fallback)", alive_candidates, len(fallback))
-
-        for x in candidates:
-            if self.stop_event.is_set():
-                return None, False
-            if deadline is not None and time.time() >= deadline:
-                return None, False
-            endpoint_ip = f"{subnet}.{x}"
-            self._set_status(f"[Quick Step 2] WG probe {endpoint_ip}...")
-            if self._probe_endpoint_with_test_tunnel(name, endpoint_ip):
-                logging.info("[QUICK] Working endpoint: %s", endpoint_ip)
-                return x, True
-
-        return None, True
-
     def _has_valid_x(self, st: dict) -> bool:
         """True if the scan has found a valid current_x (> 1)."""
         return int(st.get("current_x", 0)) > 1
@@ -1906,18 +2451,10 @@ class SurfGuardApp:
         else:
             self._set_status(f"{name}: x={new_x} (unchanged)")
 
-        if reconnect and self._is_root():
-            # The health monitor only calls recovery when the tunnel is already
-            # unhealthy (interface missing or internet failed), so always bring
-            # the tunnel back up — even when the endpoint octet is unchanged.
-            conf = self._generate_runtime_conf(name)
-            self._teardown_interface(name)
-            ok, out = self._wg_quick_up(conf)
-            if ok:
-                self.active_location = name
-                self._set_status(f"Reconnected {name} after endpoint refresh ({old_x}->{new_x})")
-            else:
-                self._set_status(f"Reconnect failed for {name}: {out}")
+        if reconnect and self._is_root() and self.desired_location == name:
+            # Same path as the supervisor: confirm the handshake and egress,
+            # and do it under the tunnel lock so a scan cannot race it.
+            return self._bring_up(name)
 
         return True
 
@@ -1943,8 +2480,16 @@ class SurfGuardApp:
             return
 
         def _run() -> None:
+            with self.tunnel_lock:
+                self._connect_gen += 1
+                self.desired_location = None
+                self.active_location = None
+                self.link_phase = "down"
+                self._egress_failures = 0
             interfaces = self._list_wg_interfaces()
             if not interfaces:
+                self._save_state()
+                self._refresh_ui()
                 self._set_status("No active WireGuard interfaces to disconnect.")
                 return
             failed: list[str] = []
@@ -1952,7 +2497,6 @@ class SurfGuardApp:
                 ok, detail = self._teardown_interface(iface)
                 if not ok:
                     failed.append(f"{iface} ({detail})")
-            self.active_location = None
             self._save_state()
             self._refresh_ui()
             if failed:
@@ -1962,58 +2506,158 @@ class SurfGuardApp:
 
         threading.Thread(target=_run, daemon=True).start()
 
-    def _pre_scan_disconnect_if_needed(self) -> None:
-        """Keep active VPN up during scans to avoid disrupting ongoing internet use."""
-        # Handshake probes now use isolated probe interfaces (ip link + wg setconf on Linux),
-        # so we avoid proactively tearing down the active tunnel before scanning.
-        return
-
-    def _recover_endpoint_quick(self, name: str, reconnect: bool = False) -> bool:
-        """Runtime recovery: fast +1 walk from current_x, bounded by a deadline."""
-        if name not in self.locations:
+    def _nudge_handshake(self, name: str) -> bool:
+        """Send traffic so a stale but living tunnel can handshake again."""
+        if self.desired_location != name:
             return False
-        self._pre_scan_disconnect_if_needed()
-        self.scanning_locations.add(name)
+        self._egress_ok()
+        time.sleep(2)
+        if self.desired_location != name or self.speed_testing:
+            return False
+        return self._assess_link(name) == "up"
+
+    def _scan_for_replacement(self, name: str) -> bool:
+        """Find a new endpoint after the current one failed to come back.
+
+        The current address is tried by `_bring_up` before this runs. This pass
+        probes a handful of candidates and remembers where it stopped, so the
+        next retry continues through the subnet instead of starting over.
+        """
+        if name not in self.locations or self.desired_location != name:
+            return False
+        st = self.state["locations"][name]
+        subnet = st["subnet"]
+        current_x = int(st.get("current_x", 0))
+        self.link_phase = "reconnecting"
         self._refresh_ui()
-        try:
-            st = self.state["locations"][name]
-            subnet = st["subnet"]
-            current_x = int(st.get("current_x", 2))
-            deadline = time.time() + QUICK_SCAN_BUDGET_SECONDS
-            self._set_status(f"Quick scan for {name} ({subnet}.{current_x}+)...")
-            result, complete = self._find_next_x(name, subnet, current_x, deadline=deadline)
-            if result is None and complete:
-                self._set_status(f"Quick scan failed for {name}, falling back to full scan...")
-                result, complete = self._find_best_x(name, subnet, current_x, fast=True, deadline=deadline)
-            if result is not None:
-                return self._apply_scan_result(name, result, reconnect)
-            # No endpoint found (budget exhausted OR complete failure). During
-            # recovery we must NOT wipe current_x: a total internet loss, for
-            # example, makes the scan fail and would otherwise disable the
-            # location. Keep the last-known-good endpoint and retry next cycle.
-            logging.info("[QUICK] %s: no endpoint found; keeping current endpoint, retrying next cycle", name)
-            self._set_status(f"{name}: no endpoint found, retrying next cycle")
-            return False
-        finally:
-            self.scanning_locations.discard(name)
-            self._refresh_ui()
+        self._set_status(f"{name}: searching for a live endpoint...")
 
-    def _health_monitor_loop(self) -> None:
+        # Drop the dead tunnel first. A probe uses the same private key, and a
+        # second session to this server would invalidate the one we still have.
+        with self.tunnel_lock:
+            if self.desired_location != name:
+                return False
+            if self._wg_interface_exists(name):
+                self._teardown_interface(name)
+            self.active_location = None
+
+        alive = self._fast_ping_candidates(subnet, 2, 255)
+        if alive:
+            candidates = [x for x, _ in alive if x != current_x][:RECOVERY_PROBES_PER_PASS]
+            if not candidates:
+                candidates = [x for x, _ in alive][:RECOVERY_PROBES_PER_PASS]
+            logging.info("[RECOVER] %s: probing ICMP responders %s", name, candidates)
+        else:
+            cursor = self._recover_cursors.get(name)
+            if cursor is None:
+                cursor = current_x + 1 if 2 <= current_x < 255 else 2
+            skip = current_x if 2 <= current_x <= 255 else None
+            candidates, cursor = probe_window(cursor, RECOVERY_PROBES_PER_PASS, skip=skip)
+            self._recover_cursors[name] = cursor
+            logging.info(
+                "[RECOVER] %s: no ICMP replies, probing %s (resume at .%s)",
+                name, candidates, cursor,
+            )
+
+        gen = self._connect_gen
+        for x in candidates:
+            if (
+                self.stop_event.is_set()
+                or self.desired_location != name
+                or self._connect_gen != gen
+                or self.speed_testing
+            ):
+                return False
+            endpoint_ip = f"{subnet}.{x}"
+            self._set_status(f"{name}: probing {endpoint_ip}...")
+            if not self._probe_endpoint_with_test_tunnel(name, endpoint_ip):
+                continue
+            with self.state_lock:
+                st["current_x"] = x
+                st["last_known_good_x"] = x
+                st["last_scan_at"] = int(time.time())
+                st.pop("scan_reason", None)
+                self._save_state()
+            self._set_status(f"{name}: switching to {endpoint_ip}")
+            if self.desired_location == name and self._bring_up(name):
+                return True
+        self._set_status(f"{name}: no new endpoint this pass")
+        return False
+
+    def _connection_supervisor_loop(self) -> None:
+        """Keep desired_location connected until the user turns it off.
+
+        Fast path: the interface is missing or the handshake is stale, so
+        bring the same endpoint back. That covers sleep, Wi-Fi changes, and a
+        crashed wireguard-go. Only when that endpoint itself will not handshake
+        do we search the subnet, a few addresses at a time.
+        """
+        self.restore_done.wait()
+        attempt = 0
         while not self.stop_event.is_set():
             try:
-                if self.active_location and not self.speed_testing:
-                    healthy, reason = self._vpn_healthy(self.active_location)
-                    if healthy:
-                        self._set_status(f"{self.active_location}: VPN healthy")
-                    else:
-                        self._set_status(
-                            f"{self.active_location}: VPN unhealthy ({reason}), trying recovery"
-                        )
-                        self._recover_endpoint_quick(self.active_location, reconnect=True)
-            except Exception as exc:  # pragma: no cover - background loop guard
-                logging.exception("Health monitor error: %s", exc)
-            finally:
-                self.stop_event.wait(CHECK_INTERVAL_SECONDS)
+                if self.speed_testing or not self.desired_location:
+                    attempt = 0
+                    if self.stop_event.wait(1.0):
+                        return
+                    continue
+
+                name = self.desired_location
+                phase = self._assess_link(name)
+                if phase == "up":
+                    attempt = 0
+                    if self.link_phase != "up" or self.active_location != name:
+                        self.active_location = name
+                        self.link_phase = "up"
+                        self._save_state()
+                        self._refresh_ui()
+                    if self._scan_jobs == 0:
+                        self._set_status(f"{name}: VPN healthy")
+                    if self._interruptible_wait(CHECK_INTERVAL_SECONDS):
+                        return
+                    continue
+
+                if self.desired_location != name or self.speed_testing:
+                    continue
+
+                self.link_phase = "reconnecting"
+                self._refresh_ui()
+                self._set_status(f"{name}: link {phase}, reconnecting")
+
+                restored = False
+                if self.speed_testing or self.desired_location != name:
+                    continue
+                if phase == "stale" and self._nudge_handshake(name):
+                    restored = True
+                elif not self.speed_testing and self.desired_location == name and self._bring_up(name):
+                    restored = True
+                if not restored and self.desired_location == name and not self.speed_testing:
+                    restored = self._scan_for_replacement(name)
+
+                if restored and self.desired_location == name:
+                    attempt = 0
+                    self.link_phase = "up"
+                    self.active_location = name
+                    self._save_state()
+                    self._refresh_ui()
+                    self._set_status(f"{name}: VPN restored")
+                    continue
+
+                if self.desired_location != name:
+                    continue
+                attempt += 1
+                delay = retry_delay(attempt)
+                self.link_phase = "reconnecting"
+                self._refresh_ui()
+                self._set_status(
+                    f"{name}: still down, retrying in {delay:.0f}s (attempt {attempt})"
+                )
+                if self._interruptible_wait(delay):
+                    return
+            except Exception:
+                logging.exception("Connection supervisor error")
+                if self.stop_event.wait(RETRY_BASE_SECONDS):
+                    return
 
     def _periodic_refresh_loop(self) -> None:
         """Periodically re-verify every location's endpoint in the background.
@@ -2027,9 +2671,14 @@ class SurfGuardApp:
         self.stop_event.wait(PERIODIC_REFRESH_SECONDS)
         while not self.stop_event.is_set():
             try:
-                if not self.speed_testing:
-                    with self.bulk_scan_lock:
-                        self._scan_all_locations(verify_last_good=True, fast=True, label="Refresh")
+                if not self.speed_testing and self._try_begin_scan_job(
+                    "Refresh scan in progress. Each location shows SCANNING until it is done."
+                ):
+                    try:
+                        with self.bulk_scan_lock:
+                            self._scan_all_locations(verify_last_good=True, fast=True, label="Refresh")
+                    finally:
+                        self._end_scan_job()
             except Exception:  # pragma: no cover - background loop guard
                 logging.exception("Periodic refresh error")
             self.stop_event.wait(PERIODIC_REFRESH_SECONDS)
@@ -2041,6 +2690,15 @@ class SurfGuardApp:
 
 
 def main() -> None:
+    if os.environ.get("SURFGUARD_SELFTEST") == "1":
+        import shutil
+        import tkinter
+        report = os.environ.get("SURFGUARD_SELFTEST_FILE", "")
+        text = f"ok tk={tkinter.TkVersion} home={APP_DIR} wg-quick={shutil.which('wg-quick')}\n"
+        print(text, end="")
+        if report:
+            Path(report).write_text(text, encoding="utf-8")
+        return
     if not CONFS_DIR.exists():
         raise SystemExit(f"Missing conf directory: {CONFS_DIR}")
 

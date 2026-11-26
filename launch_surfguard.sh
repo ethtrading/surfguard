@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# Elevated and GUI launches often have a minimal PATH. Homebrew's wg-quick
+# lives in /opt/homebrew/bin on Apple Silicon and /usr/local/bin on Intel.
+export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:${PATH:-/usr/bin:/bin}"
+
 # --- Improved Path Discovery ---
 # This resolves the physical path even if the script is a symlink
 SOURCE="${BASH_SOURCE[0]}"

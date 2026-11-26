@@ -40,12 +40,14 @@ call :create_launcher
 echo.
 echo Setup finished.
 echo Double-click "surfguard.bat" on your Desktop to start SurfGuard.
+echo It asks for Administrator permission, then keeps the last location connected.
 pause
 exit /b 0
 
 
 rem ------------------------------------------------------------------
-rem  Writes a self-contained launcher to the user's Desktop.
+rem  Desktop shortcut that calls the launcher in this folder.
+rem  %~dp0 is this setup script's folder, expanded when the block runs.
 rem ------------------------------------------------------------------
 :create_launcher
 set "DESKTOP=%USERPROFILE%\Desktop"
@@ -53,31 +55,7 @@ for /f "delims=" %%A in ('powershell -NoProfile -Command "[Environment]::GetFold
 
 (
     echo @echo off
-    echo setlocal EnableExtensions
-    echo.
-    echo rem ---- SurfGuard launcher ^(created by setup.bat^) ----
-    echo cd /d "%~dp0"
-    echo.
-    echo rem ---- Relaunch elevated if not already Administrator ----
-    echo fltmc ^>nul 2^>^&1
-    echo if %%errorlevel%% NEQ 0 ^(
-    echo     echo Requesting administrator privileges...
-    echo     powershell -NoProfile -Command "Start-Process -FilePath '%%~f0' -Verb RunAs"
-    echo     exit /b 0
-    echo ^)
-    echo.
-    echo rem ---- Activate the virtual environment ----
-    echo if exist ".venv\Scripts\activate.bat" call ".venv\Scripts\activate.bat"
-    echo.
-    echo echo Starting SurfGuard...
-    echo python surfguard.py
-    echo if errorlevel 1 ^(
-    echo     echo.
-    echo     echo SurfGuard exited with an error ^(code %%errorlevel%%^).
-    echo     pause
-    echo ^)
-    echo.
-    echo endlocal
+    echo call "%~dp0surfguard.bat"
 ) > "%DESKTOP%\surfguard.bat"
 
 echo   Created: %DESKTOP%\surfguard.bat

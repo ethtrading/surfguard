@@ -2,11 +2,11 @@
   "locations": {
     "ca-tor": {
       "subnet": "151.240.90",
-      "current_x": 127,
-      "last_known_good_x": 127,
+      "current_x": 161,
+      "last_known_good_x": 161,
       "endpoint_port": 51820,
-      "last_scan_at": 1787641913,
-      "last_connect_ok": 1787755003,
+      "last_scan_at": 1789666773,
+      "last_connect_ok": 1787763095,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
@@ -16,13 +16,13 @@
     },
     "de-ber": {
       "subnet": "82.21.174",
-      "current_x": 33,
-      "last_known_good_x": 33,
+      "current_x": 125,
+      "last_known_good_x": 125,
       "endpoint_port": 51820,
-      "last_scan_at": 1787727311,
+      "last_scan_at": 1790266559,
       "low_x": 0,
       "high_x": 0,
-      "last_connect_ok": 1787754980,
+      "last_connect_ok": 1787763142,
       "working_endpoints": [
         250
       ],
@@ -30,11 +30,11 @@
     },
     "hk-hkg": {
       "subnet": "82.140.188",
-      "current_x": 164,
-      "last_known_good_x": 164,
+      "current_x": 139,
+      "last_known_good_x": 139,
       "endpoint_port": 51820,
-      "last_connect_ok": 1787754944,
-      "last_scan_at": 1787727139,
+      "last_connect_ok": 1787765625,
+      "last_scan_at": 1795659413,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
@@ -44,11 +44,11 @@
     },
     "jp-tok": {
       "subnet": "84.46.145",
-      "current_x": 128,
-      "last_known_good_x": 128,
+      "current_x": 144,
+      "last_known_good_x": 144,
       "endpoint_port": 51820,
-      "last_connect_ok": 1787756393,
-      "last_scan_at": 1787750454,
+      "last_connect_ok": 1790145704,
+      "last_scan_at": 1790266388,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
@@ -58,11 +58,11 @@
     },
     "sg-sng": {
       "subnet": "151.244.107",
-      "current_x": 110,
-      "last_known_good_x": 110,
+      "current_x": 163,
+      "last_known_good_x": 163,
       "endpoint_port": 51820,
-      "last_connect_ok": 1787755053,
-      "last_scan_at": 1787749325,
+      "last_connect_ok": 1787763842,
+      "last_scan_at": 1789666646,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
@@ -84,11 +84,11 @@
     },
     "tw-tai": {
       "subnet": "82.21.118",
-      "current_x": 124,
-      "last_known_good_x": 124,
+      "current_x": 171,
+      "last_known_good_x": 171,
       "endpoint_port": 51820,
-      "last_scan_at": 1787759797,
-      "last_connect_ok": 1787754961,
+      "last_scan_at": 1789666699,
+      "last_connect_ok": 1787763070,
       "low_x": 0,
       "high_x": 0,
       "working_endpoints": [
@@ -98,11 +98,11 @@
     },
     "uk-man": {
       "subnet": "151.240.34",
-      "current_x": 253,
-      "last_known_good_x": 253,
+      "current_x": 129,
+      "last_known_good_x": 129,
       "endpoint_port": 51820,
-      "last_connect_ok": 1787755029,
-      "last_scan_at": 1787756441,
+      "last_connect_ok": 1787763130,
+      "last_scan_at": 1790266385,
       "low_x": 55,
       "high_x": 182,
       "working_endpoints": [],
@@ -121,13 +121,13 @@
     },
     "us-lax": {
       "subnet": "89.117.40",
-      "current_x": 128,
-      "last_known_good_x": 128,
+      "current_x": 213,
+      "last_known_good_x": 213,
       "endpoint_port": 51820,
-      "last_scan_at": 1787754938,
+      "last_scan_at": 1789666793,
       "low_x": 0,
       "high_x": 0,
-      "last_connect_ok": 1787755018,
+      "last_connect_ok": 1787763109,
       "working_endpoints": [
         18
       ],
